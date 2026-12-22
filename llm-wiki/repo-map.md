@@ -1,0 +1,41 @@
+# Repo Map
+
+Last verified: 2026-12-22
+
+Only what the fork adds or changes. `git diff --stat <upstream tag>..clearcpu` is the authority.
+
+## New code (no rebase conflicts)
+
+| Path | Role |
+| --- | --- |
+| `crates/egui_software/` | CPU rasterizer: text blits, rect and triangle fills, damage tracking |
+| `crates/eframe/src/native/software_integration.rs` | eframe backend for it; adapted from `glow_integration.rs` |
+| `crates/epaint/src/text/subpixel.rs` | sub-pixel modes, LCD filters, coverage filtering |
+| `crates/egui-wgpu/src/egui_lcd.wgsl` | dual-source shader for LCD text |
+| `crates/egui_kittest/tests/subpixel_text.rs` | manual GPU suite |
+| `crates/egui/tests/popup_scroll.rs` | popup and scroll-area regression test |
+
+## Heavily changed upstream files (expect conflicts)
+
+| Path | What the fork does there | `FORK.md` |
+| --- | --- | --- |
+| `crates/egui-winit/src/lib.rs` | pointer and wheel coalescing, button release without a click | #10, #13, #14 |
+| `crates/egui-wgpu/src/renderer.rs` | LCD pipeline, grayscale curve, buffer shrinking | #15, #16, #21 |
+| `crates/egui-wgpu/src/winit.rs` | lazy renderer, primer frame, pause and suspend, surface recovery | #13, #16, #22 |
+| `crates/eframe/src/native/wgpu_integration.rs` | visibility, first reveal, residency | #13, #16 |
+| `crates/eframe/src/native/run.rs` | raw input, hidden windows, control flow, software entry points | #4, #9, #13, #18, #22 |
+| `crates/egui/src/input_state/` | wheel smoothing, release without a click | #13, #14, #17 |
+| `crates/egui/src/memory/mod.rs` | focus inside modal layers | #6 |
+| `crates/epaint/src/text/font.rs` | sub-pixel rasterization branch | #2 |
+
+## Which test covers what
+
+| Change | Test |
+| --- | --- |
+| Rasterizer, damage tracking, text blits | `cargo test -p egui_software` |
+| Atlas, filters, text options | `cargo test -p epaint` |
+| Focus, input, wheel smoothing, popups | `cargo test -p egui` |
+| Repaint throttles | `cargo test -p egui-winit` |
+| Texture replay, pipeline policy, WGSL validation | `cargo test -p egui-wgpu` |
+| Event loop, residency, present policy | `cargo test -p eframe`, once more with `software` |
+| Real GPU output | manual suite, see `build.md` |
