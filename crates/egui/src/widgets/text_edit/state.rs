@@ -60,6 +60,11 @@ pub struct TextEditState {
     /// The selection last sent with [`crate::OutputCommand::TextSelectionSettled`].
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) reported_selection: Option<CCursorRange>,
+
+    /// CLEARCPU: whether the cursor was being painted the last time this
+    /// `TextEdit` ran, so the blink restarts "on" when it starts again.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) cursor_showing: bool,
 }
 
 impl TextEditState {
