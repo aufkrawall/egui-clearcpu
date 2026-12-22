@@ -77,6 +77,44 @@ pub fn create_render_state(
     .expect("Failed to create render state")
 }
 
+/// Create a headless render state whose pipelines are still to be compiled.
+///
+/// `create_render_state_with_format` needs the target format settled before the pipelines are
+/// baked into a renderer, which eager creation does not allow.
+fn create_render_state_without_renderer(setup: WgpuSetup) -> egui_wgpu::RenderState {
+    // No display handle needed for headless testing — we don't present to a window.
+    let instance = pollster::block_on(setup.new_instance());
+
+    pollster::block_on(egui_wgpu::RenderState::create_without_renderer(
+        &egui_wgpu::WgpuConfiguration {
+            wgpu_setup: setup,
+            ..Default::default()
+        },
+        &instance,
+        None,
+    ))
+    .expect("Failed to create render state")
+}
+
+/// Create a headless renderer with an explicit target format.
+///
+/// The default headless setup selects a gamma-unaware target. This variant exists so the
+/// manual LCD hardware suite can exercise the sRGB-framebuffer shader entry point.
+pub fn create_render_state_with_format(
+    setup: WgpuSetup,
+    options: egui_wgpu::RendererOptions,
+    target_format: wgpu::TextureFormat,
+) -> egui_wgpu::RenderState {
+    let mut state = create_render_state_without_renderer(setup);
+    // The pipelines bake the target format in, so it has to be selected before the renderer
+    // is compiled. The slot behind `ensure_renderer` is shared with every clone of the state,
+    // so the renderer stays reachable through `state` even though the returned lock is
+    // discarded here.
+    state.target_format = target_format;
+    let _renderer = state.ensure_renderer(options);
+    state
+}
+
 /// Utility to render snapshots from a [`crate::Harness`] using [`egui_wgpu`].
 pub struct WgpuTestRenderer {
     render_state: RenderState,
@@ -101,8 +139,24 @@ impl WgpuTestRenderer {
 
     /// Create a new [`WgpuTestRenderer`] with the given setup.
     pub fn from_setup(setup: WgpuSetup) -> Self {
+        Self::from_setup_and_options(setup, egui_wgpu::RendererOptions::PREDICTABLE)
+    }
+
+    /// Create a new [`WgpuTestRenderer`] from a setup and explicit render options.
+    pub fn from_setup_and_options(setup: WgpuSetup, options: egui_wgpu::RendererOptions) -> Self {
         Self {
-            render_state: create_render_state(setup, egui_wgpu::RendererOptions::PREDICTABLE),
+            render_state: create_render_state(setup, options),
+        }
+    }
+
+    /// Create a new [`WgpuTestRenderer`] with an explicit target framebuffer format.
+    pub fn from_setup_and_format(
+        setup: WgpuSetup,
+        options: egui_wgpu::RendererOptions,
+        target_format: wgpu::TextureFormat,
+    ) -> Self {
+        Self {
+            render_state: create_render_state_with_format(setup, options, target_format),
         }
     }
 
