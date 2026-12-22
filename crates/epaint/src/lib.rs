@@ -71,7 +71,7 @@ pub use self::{
     stats::PaintStats,
     stroke::{PathStroke, Stroke, StrokeKind},
     tessellator::{TessellationOptions, Tessellator},
-    text::{FontFamily, FontId, Fonts, FontsView, Galley, TextOptions},
+    text::{FontFamily, FontId, Fonts, FontsView, Galley, LcdFilter, SubpixelMode, TextOptions},
     texture_atlas::{PreparedDisc, TextureAtlas},
     texture_handle::TextureHandle,
     textures::TextureManager,

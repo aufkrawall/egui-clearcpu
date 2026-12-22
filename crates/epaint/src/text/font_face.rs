@@ -108,6 +108,7 @@ impl FontCell {
         glyph_id: GlyphId,
         bin: SubpixelBin,
         hinting_target: skrifa::outline::Target,
+        options: &TextOptions,
     ) -> Option<GlyphBitmap> {
         let location: skrifa::instance::LocationRef<'_> = (&metrics.location).into();
 
@@ -163,6 +164,11 @@ impl FontCell {
         let height = bounds.height() as u16;
         if width == 0 || height == 0 {
             return None;
+        }
+
+        // CLEARCPU: per-channel coverage. The grayscale path below is upstream's.
+        if !options.subpixel.is_off() {
+            return rasterize_subpixel(&path, bounds, options);
         }
 
         let mut ctx = vello_cpu::RenderContext::new_with(width, height, render_settings());
@@ -304,6 +310,113 @@ impl FontCell {
             is_color: true,
         })
     }
+}
+
+/// CLEARCPU: rasterize one glyph outline with per-channel (LCD) coverage.
+///
+/// The outline is filled at **3x horizontal resolution** so each of a pixel's three
+/// sub-pixels gets its own coverage sample, then a short symmetric FIR filter turns
+/// those samples into per-pixel RGB coverage.
+///
+/// Hinting is deliberately *not* re-run at 3x: the caller has already grid-fit the
+/// outline against the physical pixel grid, and only the sampling is finer. That is
+/// what `FreeType` and `DirectWrite` both do, and doing it the other way would snap stems
+/// to sub-pixel boundaries and destroy the vertical alignment hinting exists for.
+fn rasterize_subpixel(
+    path: &kurbo::BezPath,
+    mut bounds: kurbo::Rect,
+    options: &TextOptions,
+) -> Option<GlyphBitmap> {
+    // The 5-tap filter reaches 2/3 of a pixel past the outermost lit sub-pixel. Expanding
+    // by a whole *physical* pixel keeps the glyph offset an integer number of pixels, which
+    // is what lets `tessellate_glyphs`' rounding -- and the software renderer's 1:1 blit --
+    // stay exact.
+    bounds.x0 -= 1.0;
+    bounds.x1 += 1.0;
+    let width = bounds.width() as usize;
+    let height = bounds.height() as usize;
+    if crate::text::MAX_GLYPH_SIZE < width || crate::text::MAX_GLYPH_SIZE < height {
+        return None; // The atlas would refuse it, and `3 * width` might not fit a `u16`.
+    }
+    let w3 = 3 * width;
+
+    let mut ctx = vello_cpu::RenderContext::new_with(w3 as u16, height as u16, render_settings());
+    // `kurbo::Affine` composes right-to-left: translate into the bitmap, then stretch
+    // horizontally by three.
+    ctx.set_transform(
+        kurbo::Affine::scale_non_uniform(3.0, 1.0)
+            * kurbo::Affine::translate((-bounds.x0, -bounds.y0)),
+    );
+    ctx.set_paint(color::OpaqueColor::<color::Srgb>::WHITE);
+    ctx.fill_path(path);
+    let mut dest = vello_cpu::Pixmap::new(w3 as u16, height as u16);
+    let mut resources = vello_cpu::Resources::new();
+    ctx.flush();
+    ctx.render(&mut dest, &mut resources);
+
+    // The glyph is painted white, so the alpha channel is the coverage.
+    let samples: Vec<u8> = dest
+        .data_as_u8_slice()
+        .iter()
+        .skip(3)
+        .step_by(4)
+        .copied()
+        .collect();
+
+    let mut pixels = Vec::with_capacity(width * height);
+    let mut filtered = Vec::with_capacity(width);
+    for row in samples.chunks_exact(w3) {
+        crate::text::subpixel::filter_row(row, width, options.lcd_filter, &mut filtered);
+        pixels.extend(filtered.iter().map(|rgb| {
+            lcd_texel(crate::text::subpixel::apply_cleartype_level(
+                *rgb,
+                options.cleartype_level,
+            ))
+        }));
+    }
+
+    Some(GlyphBitmap {
+        image: ColorImage::new([width, height], pixels),
+        offset_px: vec2(bounds.x0 as f32, bounds.y0 as f32),
+        is_color: false,
+    })
+}
+
+/// Pack one filtered RGB-coverage sample into the atlas tag documented in
+/// [`crate::text::SubpixelMode`].
+#[inline]
+fn lcd_texel(rgb: [u8; 3]) -> Color32 {
+    // `(0,0,0,0)` is zero coverage and stays as-is. Any non-zero coverage is tagged by
+    // alpha zero; renderers recover mean coverage from RGB rather than alpha. Color glyphs
+    // keep a non-zero premultiplied alpha and remain distinguishable.
+    Color32::from_rgba_premultiplied(rgb[0], rgb[1], rgb[2], 0)
+}
+
+/// CLEARCPU: the hinting target actually used for one glyph.
+///
+/// Under sub-pixel text, fonts hinted by their own TrueType/CFF instructions get
+/// `SmoothMode::Lcd` so `GETINFO` reports LCD `ClearType` instead of grayscale `ClearType`;
+/// for those fonts that is the only effect. Fonts without instructions go through the
+/// autohinter, where `SmoothMode::Lcd` (like `FreeType`'s `FT_LOAD_TARGET_LCD`) also turns
+/// horizontal hinting and stem adjustment OFF. That would silently drop the horizontal
+/// grid-fitting a `light: false` profile asks for, so the autohinter keeps the requested
+/// mode.
+fn lcd_aware_hinting_target(
+    requested: skrifa::outline::Target,
+    subpixel: bool,
+    uses_interpreter: bool,
+) -> skrifa::outline::Target {
+    let mut target = requested;
+    if subpixel
+        && uses_interpreter
+        && let skrifa::outline::Target::Smooth {
+            mode: mode @ skrifa::outline::SmoothMode::Normal,
+            ..
+        } = &mut target
+    {
+        *mode = skrifa::outline::SmoothMode::Lcd;
+    }
+    target
 }
 
 impl Hinting {
@@ -713,10 +826,18 @@ impl FontFace {
         metrics: &StyledMetrics,
         glyph_id: GlyphId,
         bin: SubpixelBin,
+        options: &TextOptions,
     ) -> Option<GlyphBitmap> {
-        let hinting_target = self.tweak.hinting_target.into();
+        let hinting_target = lcd_aware_hinting_target(
+            self.tweak.hinting_target.into(),
+            !options.subpixel.is_off(),
+            self.font
+                .borrow_dependent()
+                .outline_glyphs
+                .prefer_interpreter(),
+        );
         self.font
-            .rasterize_glyph(metrics, glyph_id, bin, hinting_target)
+            .rasterize_glyph(metrics, glyph_id, bin, hinting_target, options)
     }
 }
 
@@ -757,7 +878,49 @@ fn is_color_bitmap(data: &skrifa::bitmap::BitmapData<'_>) -> bool {
 mod tests {
     use skrifa::instance::{LocationRef, NormalizedCoord};
 
-    use super::same_location;
+    use super::{lcd_texel, same_location};
+
+    #[test]
+    fn lcd_hinting_upgrade_applies_only_to_instruction_hinted_fonts() {
+        use skrifa::outline::{SmoothMode, Target};
+        let full = Target::Smooth {
+            mode: SmoothMode::Normal,
+            symmetric_rendering: false,
+            preserve_linear_metrics: false,
+        };
+        let lcd = Target::Smooth {
+            mode: SmoothMode::Lcd,
+            symmetric_rendering: false,
+            preserve_linear_metrics: false,
+        };
+        assert_eq!(super::lcd_aware_hinting_target(full, true, true), lcd);
+        // The autohinter would drop horizontal hinting under `SmoothMode::Lcd`.
+        assert_eq!(super::lcd_aware_hinting_target(full, true, false), full);
+        assert_eq!(super::lcd_aware_hinting_target(full, false, true), full);
+        let light: Target = SmoothMode::Light.into();
+        assert_eq!(super::lcd_aware_hinting_target(light, true, true), light);
+        assert_eq!(
+            super::lcd_aware_hinting_target(Target::Mono, true, true),
+            Target::Mono
+        );
+    }
+
+    #[test]
+    fn lcd_texels_use_zero_alpha_as_the_subpixel_tag() {
+        use crate::text::subpixel::is_lcd_texel;
+
+        for rgb in [[255, 128, 0], [128, 128, 128], [255, 255, 255]] {
+            let texel = lcd_texel(rgb);
+            assert_eq!(texel.to_array(), [rgb[0], rgb[1], rgb[2], 0]);
+            assert!(is_lcd_texel(texel));
+        }
+
+        assert_eq!(lcd_texel([0, 0, 0]).to_array(), [0, 0, 0, 0]);
+        assert!(!is_lcd_texel(lcd_texel([0, 0, 0])));
+
+        let color_glyph = crate::Color32::from_rgba_premultiplied(200, 40, 10, 220);
+        assert!(!is_lcd_texel(color_glyph));
+    }
 
     #[test]
     fn default_location_with_and_without_coordinates_is_the_same() {

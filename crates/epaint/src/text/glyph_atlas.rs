@@ -303,9 +303,11 @@ impl GlyphAtlas {
             ..
         } = self;
         let allocation = *outline_glyphs.entry(key).or_insert_with(|| {
-            face.rasterize_glyph(metrics, glyph_id, bin)
+            face.rasterize_glyph(metrics, glyph_id, bin, atlas.options())
                 .and_then(|bitmap| {
-                    let transfer = Self::transfer_function(atlas, bitmap.is_color);
+                    // CLEARCPU: per-channel coverage is stored as it is, like color.
+                    let is_lcd = !atlas.options().subpixel.is_off();
+                    let transfer = Self::transfer_function(atlas, bitmap.is_color || is_lcd);
                     let mut uv_rect =
                         Self::allocate_bitmap(atlas, &bitmap, metrics.pixels_per_point, transfer)?;
                     uv_rect.offset.y += metrics.y_offset_in_points;
