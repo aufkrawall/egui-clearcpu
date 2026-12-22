@@ -327,6 +327,16 @@ pub struct FontsView<'a> {
 }
 
 impl FontsView<'_> {
+    // CLEARCPU: the glyph atlas is needed by anyone who tessellates outside
+    // `Context::tessellate` -- `Tessellator::new` takes its size and its prepared discs --
+    // and `Context::fonts` only hands out a `FontsView`. Upstreamable.
+    /// The font atlas.
+    /// Pass this to [`crate::Tessellator`].
+    #[inline]
+    pub fn texture_atlas(&self) -> &TextureAtlas {
+        self.fonts.glyphs.atlas()
+    }
+
     #[inline]
     pub fn options(&self) -> &TextOptions {
         self.fonts.options()
