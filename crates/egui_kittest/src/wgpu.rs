@@ -113,7 +113,8 @@ impl WgpuTestRenderer {
     pub fn from_render_state(render_state: RenderState) -> Self {
         assert!(
             render_state
-                .renderer
+                .renderer()
+                .expect("a created RenderState has a renderer")
                 .read()
                 .texture(&egui::epaint::TextureId::Managed(0))
                 .is_none(),
@@ -138,7 +139,11 @@ impl crate::TestRenderer for WgpuTestRenderer {
     }
 
     fn handle_delta(&mut self, delta: &mut TexturesDelta) {
-        let mut renderer = self.render_state.renderer.write();
+        let mut renderer = self
+            .render_state
+            .renderer()
+            .expect("a created RenderState has a renderer")
+            .write();
         #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
         for (id, images) in delta.set.drain() {
             for image in images {
@@ -163,7 +168,11 @@ impl crate::TestRenderer for WgpuTestRenderer {
         ctx: &egui::Context,
         output: &egui::FullOutput,
     ) -> Result<RgbaImage, String> {
-        let mut renderer = self.render_state.renderer.write();
+        let mut renderer = self
+            .render_state
+            .renderer()
+            .expect("a created RenderState has a renderer")
+            .write();
         let text_options = ctx.fonts(|fonts| *fonts.options());
         renderer.set_text_options(&text_options);
 

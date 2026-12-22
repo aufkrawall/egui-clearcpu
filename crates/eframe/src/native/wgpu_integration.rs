@@ -30,7 +30,9 @@ use crate::{
     App, AppCreator, CreationContext, NativeOptions, Result, Storage,
     native::{
         epi_integration::EpiIntegration,
-        winit_integration::{EventResult, sleep_if_invisible_or_minimized},
+        winit_integration::{
+            EventResult, ResidencyAction, ResidencyTimer, sleep_if_invisible_or_minimized,
+        },
     },
 };
 
@@ -43,6 +45,9 @@ pub struct WgpuWinitApp<'app> {
     repaint_proxy: Arc<Mutex<EventLoopProxy<UserEvent>>>,
     app_name: String,
     native_options: NativeOptions,
+
+    /// When the event loop was created, for the first-reveal latency log.
+    event_loop_started: Instant,
 
     /// Set at initialization, then taken and set to `None` in `init_run_state`.
     app_creator: Option<AppCreator<'app>>,
@@ -89,6 +94,9 @@ pub struct SharedState {
     viewport_from_window: HashMap<WindowId, ViewportId>,
     focused_viewport: Option<ViewportId>,
     resized_viewport: Option<ViewportId>,
+
+    /// Keeps the hidden-window grace window for the painter's resident GPU state.
+    residency: ResidencyTimer,
 }
 
 pub type Viewports = egui::OrderedViewportIdMap<Viewport>;
@@ -110,6 +118,10 @@ pub struct Viewport {
     /// Window surface state that's initialized when the app starts running via a Resumed event
     /// and on Android will also be destroyed if the application is paused.
     window: Option<Arc<Window>>,
+
+    /// The app's latest explicit visibility request. Kept separately from the native window
+    /// because Wayland reports visibility as unknown and does not implement `set_visible`.
+    app_visible: Option<bool>,
 
     /// `window` and `egui_winit` are initialized together.
     egui_winit: Option<egui_winit::State>,
@@ -144,6 +156,7 @@ impl<'app> WgpuWinitApp<'app> {
             repaint_proxy: Arc::new(Mutex::new(event_loop.create_proxy())),
             app_name: app_name.to_owned(),
             native_options,
+            event_loop_started: Instant::now(),
             running: None,
             app_creator: Some(app_creator),
             egui_ctx,
@@ -261,7 +274,7 @@ impl<'app> WgpuWinitApp<'app> {
 
         let wgpu_render_state = painter.render_state();
 
-        let integration = EpiIntegration::new(
+        let mut integration = EpiIntegration::new(
             egui_ctx.clone(),
             &window,
             &self.app_name,
@@ -273,6 +286,10 @@ impl<'app> WgpuWinitApp<'app> {
             None,
             wgpu_render_state.clone(),
         );
+
+        // The device was created above, so report the reveal latency from the event loop
+        // instead of from here.
+        integration.note_event_loop_start(self.event_loop_started);
 
         {
             let event_loop_proxy = Arc::clone(&self.repaint_proxy);
@@ -347,6 +364,7 @@ impl<'app> WgpuWinitApp<'app> {
                 actions_requested: Default::default(),
                 viewport_ui_cb: None,
                 window: Some(window),
+                app_visible: None,
                 egui_winit: Some(egui_winit),
                 pending_delta: Default::default(),
             },
@@ -359,6 +377,7 @@ impl<'app> WgpuWinitApp<'app> {
             painter,
             focused_viewport: Some(ViewportId::ROOT),
             resized_viewport: None,
+            residency: ResidencyTimer::default(),
         }));
 
         {
@@ -629,7 +648,11 @@ impl WgpuWinitRunning<'_> {
             let mut shared_lock = shared.borrow_mut();
 
             let SharedState {
-                viewports, painter, ..
+                egui_ctx,
+                viewports,
+                painter,
+                residency,
+                ..
             } = &mut *shared_lock;
 
             if viewport_id != ViewportId::ROOT {
@@ -649,41 +672,79 @@ impl WgpuWinitRunning<'_> {
                 }
             }
 
-            let Some(viewport) = viewports.get_mut(&viewport_id) else {
+            let Some(viewport) = viewports.get(&viewport_id) else {
                 return Ok(EventResult::Wait);
             };
 
-            let Viewport {
-                viewport_ui_cb,
-                window,
-                egui_winit,
-                info,
-                ..
-            } = viewport;
-
-            let viewport_ui_cb = viewport_ui_cb.clone();
-
-            let Some(window) = window else {
+            let Some(window) = viewport.window.as_ref() else {
                 return Ok(EventResult::Wait);
             };
-            egui_winit::update_viewport_info(info, &integration.egui_ctx, window, false);
+            let viewport_ui_cb = viewport.viewport_ui_cb.clone();
+            let window = Arc::clone(window);
 
-            let is_visible = viewport.info.visible().unwrap_or(true);
-
-            {
-                profiling::scope!("set_window");
-                pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(window))))?;
+            if let Some(viewport) = viewports.get_mut(&viewport_id) {
+                egui_winit::update_viewport_info(
+                    &mut viewport.info,
+                    &integration.egui_ctx,
+                    &window,
+                    false,
+                );
             }
 
-            let Some(egui_winit) = egui_winit.as_mut() else {
-                return Ok(EventResult::Wait);
-            };
-            let mut raw_input = egui_winit.take_egui_input(window);
+            let is_visible = viewports
+                .get(&viewport_id)
+                .is_some_and(|viewport| viewport_is_visible(viewport, integration.is_first_frame));
+            let descendant_visible =
+                is_visible_descendant_with(viewports, viewport_id, &|viewport| {
+                    viewport_is_visible(viewport, false)
+                });
+            let show_ui = FrameVisibility::new(is_visible, descendant_visible).run_ui;
 
-            let show_ui = is_visible || is_viewport_or_descendant_visible(viewports, viewport_id);
+            let gpu_target = if is_visible {
+                Some((viewport_id, Arc::clone(&window)))
+            } else if show_ui && painter.render_state().is_none() {
+                visible_viewport_with_window(viewports)
+            } else {
+                None
+            };
+
+            if let Some((gpu_viewport_id, gpu_window)) = gpu_target {
+                profiling::scope!("set_window");
+                if let Err(err) =
+                    pollster::block_on(painter.set_window(gpu_viewport_id, Some(gpu_window)))
+                {
+                    if integration.is_first_frame {
+                        return Err(err.into());
+                    }
+                    log::warn!("Transient wgpu set_window failure for {gpu_viewport_id:?}: {err}");
+                    integration.egui_ctx.request_repaint_after_for(
+                        std::time::Duration::from_millis(100),
+                        gpu_viewport_id,
+                    );
+                    return Ok(EventResult::Wait);
+                }
+            }
+
+            apply_residency(
+                &mut integration.frame.wgpu_render_state,
+                painter,
+                egui_ctx,
+                residency,
+                viewport_id,
+                show_ui || any_viewport_visible(viewports),
+            );
 
             integration.pre_update();
 
+            let mut raw_input = {
+                let Some(viewport) = viewports.get_mut(&viewport_id) else {
+                    return Ok(EventResult::Wait);
+                };
+                let Some(egui_winit) = viewport.egui_winit.as_mut() else {
+                    return Ok(EventResult::Wait);
+                };
+                egui_winit.take_egui_input(&window)
+            };
             raw_input.time = Some(integration.beginning.elapsed().as_secs_f64());
             raw_input.viewports = viewports
                 .iter()
@@ -733,16 +794,39 @@ impl WgpuWinitRunning<'_> {
                 }
             }
 
-            sleep_if_invisible_or_minimized(
-                shared
-                    .borrow()
-                    .viewports
-                    .get(&viewport_id)
-                    .and_then(|viewport| viewport.window.as_deref()),
-            );
+            let (now_visible, any_visible_after) = {
+                let shared_ref = shared.borrow();
+                let viewport = shared_ref.viewports.get(&viewport_id);
+                let window = viewport.and_then(|viewport| viewport.window.as_deref());
+                sleep_if_invisible_or_minimized(window);
+                (
+                    viewport.is_some_and(|viewport| viewport_is_visible(viewport, false)),
+                    any_viewport_visible(&shared_ref.viewports),
+                )
+            };
+
+            {
+                let mut shared_mut = shared.borrow_mut();
+                let SharedState {
+                    egui_ctx,
+                    painter,
+                    residency,
+                    ..
+                } = &mut *shared_mut;
+                apply_residency(
+                    &mut integration.frame.wgpu_render_state,
+                    painter,
+                    egui_ctx,
+                    residency,
+                    viewport_id,
+                    any_visible_after,
+                );
+            }
 
             return Ok(if integration.should_close() {
                 EventResult::CloseRequested
+            } else if now_visible {
+                EventResult::RepaintNext(window_id)
             } else {
                 EventResult::Wait
             });
@@ -763,8 +847,13 @@ impl WgpuWinitRunning<'_> {
             viewports,
             painter,
             viewport_from_window,
+            residency,
             ..
         } = &mut *shared_mut;
+
+        // Immediate viewport rendering may have initialized the shared renderer while
+        // the parent UI ran. Keep the frame's public accessor in sync before paint.
+        integration.frame.wgpu_render_state = painter.render_state();
 
         let FullOutput {
             platform_output,
@@ -795,17 +884,48 @@ impl WgpuWinitRunning<'_> {
 
         egui_winit.handle_platform_output_with_event_loop(window, event_loop, platform_output);
 
-        // The app's final root `Visible(..)` decides eframe's first-frame reveal.
+        // The app's final root `Visible(..)` decides eframe's first-frame reveal. It is read
+        // before painting so the cleared primer frame below reveals through the same decision.
         let reveal_first_frame = match viewport_output.get(&ViewportId::ROOT) {
             Some(output) => first_frame_reveal_from_commands(&output.commands),
             None => true,
         };
+        let is_first_reveal = integration.is_first_frame && reveal_first_frame;
         // CLEARCPU: do not present on the first frame when the app
         // explicitly requested `Visible(false)` (e.g. `--minimized-to-tray`);
         // presenting on Wayland immediately maps the surface for one frame.
         let should_present = is_visible && (!integration.is_first_frame || reveal_first_frame);
 
+        let mut first_frame_reveal_in_progress = false;
         let vsync_secs = if should_present {
+            // Building the pipelines is most of the time between "the window exists" and "the
+            // window shows something". Present one cleared frame in the app's own background
+            // colour and reveal the window through it, so that wait happens with the themed
+            // background on screen instead of a white or stale window.
+            //
+            // A cleared frame can only reveal a window that is not on screen yet, so it is
+            // gated on that reveal itself: it runs once, before the first reveal, and never
+            // again. A restore of an already-visible window paints the real ui in this frame,
+            // even when the device was torn down and rebuilt while it was hidden. A failed or
+            // skipped primer only costs this frame's head start.
+            if is_first_reveal && painter.needs_primer(egui::ViewportId::ROOT) {
+                profiling::scope!("reveal_primer");
+                let clear_color = app.clear_color(&egui_ctx.global_style().visuals);
+                match painter.present_clear(viewport_id, clear_color, window) {
+                    // Only a frame that actually reached the screen may reveal the window.
+                    // Anything else would show the uninitialised backbuffer this cleared
+                    // frame exists to replace, and the reveal is a one-time decision.
+                    Ok(true) => integration.post_rendering(window, reveal_first_frame),
+                    Ok(false) => {
+                        log::debug!(
+                            "The cleared primer frame was not presented; revealing with content"
+                        );
+                    }
+                    // No cleared frame on screen, so the paint below reveals with content.
+                    Err(err) => log::debug!("Presenting the cleared primer frame failed: {err}"),
+                }
+            }
+
             let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
             let mut screenshot_commands = vec![];
@@ -852,6 +972,7 @@ impl WgpuWinitRunning<'_> {
                 }
             }
 
+            first_frame_reveal_in_progress = is_first_reveal;
             integration.post_rendering(window, reveal_first_frame);
 
             vsync_secs
@@ -873,6 +994,15 @@ impl WgpuWinitRunning<'_> {
         viewports.retain(|id, _| active_viewports_ids.contains(id));
         viewport_from_window.retain(|_, id| active_viewports_ids.contains(id));
         painter.gc_viewports(&active_viewports_ids);
+
+        apply_residency(
+            &mut integration.frame.wgpu_render_state,
+            painter,
+            egui_ctx,
+            residency,
+            viewport_id,
+            any_viewport_visible(viewports) || first_frame_reveal_in_progress,
+        );
 
         let window = viewport_from_window
             .get(&window_id)
@@ -959,6 +1089,9 @@ impl WgpuWinitRunning<'_> {
             }
 
             winit::event::WindowEvent::Resized(physical_size) => {
+                // A zero-sized Resized event is the Windows minimize signal. Request an
+                // immediate pass even when egui does not, so hidden GPU state is released.
+                repaint_asap = true;
                 // Resize with 0 width and height is used by winit to signal a minimize event on Windows.
                 // See: https://github.com/rust-windowing/winit/issues/208
                 // This solves an issue where the app would panic when minimizing on Windows.
@@ -981,7 +1114,9 @@ impl WgpuWinitRunning<'_> {
                 if let Some(viewport_id) = viewport_id
                     && let Some(viewport) = shared.viewports.get_mut(&viewport_id)
                 {
+                    let changed = viewport.info.occluded != Some(*is_occluded);
                     viewport.info.occluded = Some(*is_occluded);
+                    repaint_asap |= changed;
                 }
             }
 
@@ -1025,7 +1160,7 @@ impl WgpuWinitRunning<'_> {
 
         if integration.should_close() {
             EventResult::CloseRequested
-        } else if event_response.repaint {
+        } else if event_response.repaint || repaint_asap {
             if repaint_asap {
                 EventResult::RepaintNow(window_id)
             } else {
@@ -1045,6 +1180,11 @@ impl Viewport {
         mut commands: Vec<egui::ViewportCommand>,
     ) {
         self.deferred_commands.append(&mut commands);
+        for command in &self.deferred_commands {
+            if let egui::ViewportCommand::Visible(visible) = command {
+                self.app_visible = Some(*visible);
+            }
+        }
 
         if let Some(window) = self.window.as_ref() {
             egui_winit::process_viewport_commands(
@@ -1063,7 +1203,7 @@ impl Viewport {
         event_loop: &ActiveEventLoop,
         egui_ctx: &egui::Context,
         windows_id: &mut HashMap<WindowId, ViewportId>,
-        painter: &mut egui_wgpu::winit::Painter,
+        painter: &egui_wgpu::winit::Painter,
     ) {
         if self.window.is_some() {
             return; // we already have one
@@ -1078,12 +1218,6 @@ impl Viewport {
                 windows_id.insert(window.id(), viewport_id);
 
                 let window = Arc::new(window);
-
-                if let Err(err) =
-                    pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(&window))))
-                {
-                    log::error!("on set_window: viewport_id {viewport_id:?} {err}");
-                }
 
                 self.egui_winit = Some(egui_winit::State::new(
                     egui_ctx.clone(),
@@ -1126,6 +1260,77 @@ fn create_window(
     Ok((window, viewport_builder))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameVisibility {
+    /// Whether this viewport's own surface should be painted.
+    paint_self: bool,
+    /// Whether this viewport's UI must run to reach a visible descendant.
+    run_ui: bool,
+}
+
+impl FrameVisibility {
+    fn new(paint_self: bool, descendant_visible: bool) -> Self {
+        Self {
+            paint_self,
+            run_ui: paint_self || descendant_visible,
+        }
+    }
+}
+
+fn effective_viewport_visible(
+    info_visible: Option<bool>,
+    app_visible: Option<bool>,
+    native_window_visible: Option<bool>,
+    first_frame_reveal: bool,
+) -> bool {
+    !matches!(app_visible, Some(false))
+        && info_visible.unwrap_or(true)
+        && (first_frame_reveal || native_window_visible != Some(false))
+}
+
+fn viewport_is_visible(viewport: &Viewport, first_frame_reveal: bool) -> bool {
+    let Some(window) = &viewport.window else {
+        return false;
+    };
+    effective_viewport_visible(
+        viewport.info.visible(),
+        viewport.app_visible,
+        window.is_visible(),
+        first_frame_reveal,
+    )
+}
+
+fn is_visible_descendant_with(
+    viewports: &Viewports,
+    viewport_id: ViewportId,
+    is_visible: &impl Fn(&Viewport) -> bool,
+) -> bool {
+    viewports.values().any(|child| {
+        child.ids.parent == viewport_id
+            && child.ids.this != viewport_id
+            && (is_visible(child)
+                || is_visible_descendant_with(viewports, child.ids.this, is_visible))
+    })
+}
+
+fn any_viewport_visible(viewports: &Viewports) -> bool {
+    viewports
+        .values()
+        .any(|viewport| viewport_is_visible(viewport, false))
+}
+
+fn visible_viewport_with_window(viewports: &Viewports) -> Option<(ViewportId, Arc<Window>)> {
+    viewports.values().find_map(|viewport| {
+        if !viewport_is_visible(viewport, false) {
+            return None;
+        }
+        viewport
+            .window
+            .as_ref()
+            .map(|window| (viewport.ids.this, Arc::clone(window)))
+    })
+}
+
 fn first_frame_reveal_from_commands(commands: &[egui::ViewportCommand]) -> bool {
     let mut reveal = true;
     for command in commands {
@@ -1136,23 +1341,56 @@ fn first_frame_reveal_from_commands(commands: &[egui::ViewportCommand]) -> bool 
     reveal
 }
 
-/// Is this viewport, or any of its (transitive) descendant viewports, visible?
-///
-/// Immediate viewports are rendered inline while their parent's UI runs, so even
-/// if this viewport's window is occluded or minimized we must still run its UI to
-/// give any visible descendant a chance to be painted.
-fn is_viewport_or_descendant_visible(viewports: &Viewports, viewport_id: ViewportId) -> bool {
-    let Some(viewport) = viewports.get(&viewport_id) else {
-        return false;
-    };
-    if viewport.info.visible().unwrap_or(true) {
-        return true;
+fn initial_app_visibility(viewport_id: ViewportId, builder_visible: Option<bool>) -> Option<bool> {
+    if viewport_id == ViewportId::ROOT {
+        // eframe deliberately starts the root hidden so its first painted frame can
+        // reveal without a white flash; that implementation detail is not an app request.
+        None
+    } else {
+        builder_visible
     }
-    viewports.values().any(|child| {
-        child.ids.parent == viewport_id
-            && child.ids.this != viewport_id
-            && is_viewport_or_descendant_visible(viewports, child.ids.this)
-    })
+}
+
+/// Keep, pause or release the painter's resident GPU objects, and mirror the decision in the
+/// frame's render state.
+///
+/// `frame_render_state` must not keep the device alive while nothing paints (see
+/// `FORK.md` #16), so it follows the decision. While the grace runs, the event that
+/// ends it is a repaint request, so a hidden window sleeps until then instead of polling.
+fn apply_residency(
+    frame_render_state: &mut Option<egui_wgpu::RenderState>,
+    painter: &mut egui_wgpu::winit::Painter,
+    egui_ctx: &egui::Context,
+    residency: &mut ResidencyTimer,
+    viewport_id: ViewportId,
+    visible: bool,
+) {
+    let now = Instant::now();
+    let was_suspended = residency.is_suspended();
+    let action = residency.observe(now, visible);
+
+    match action {
+        ResidencyAction::Keep => *frame_render_state = painter.render_state(),
+        ResidencyAction::Pause => {
+            log::debug!("Released the {viewport_id:?} surfaces, keeping the device resident");
+            *frame_render_state = None;
+            painter.pause();
+            egui_ctx.request_repaint_after_for(residency.remaining_grace(now), viewport_id);
+        }
+        ResidencyAction::KeepResident => {
+            *frame_render_state = None;
+            egui_ctx.request_repaint_after_for(residency.remaining_grace(now), viewport_id);
+        }
+        ResidencyAction::Suspend => {
+            // A window past the grace resolves to this on every frame it runs, and releasing
+            // a released device is a no-op, so only the transition is worth a line.
+            if !was_suspended {
+                log::debug!("Released the resident GPU state of {viewport_id:?} after the grace");
+            }
+            *frame_render_state = None;
+            painter.suspend();
+        }
+    }
 }
 
 fn render_immediate_viewport(
@@ -1168,7 +1406,7 @@ fn render_immediate_viewport(
         mut viewport_ui_cb,
     } = immediate_viewport;
 
-    let input = {
+    let (input, paint_self) = {
         let SharedState {
             egui_ctx,
             viewports,
@@ -1191,18 +1429,38 @@ fn render_immediate_viewport(
             });
         }
 
-        let (Some(window), Some(egui_winit)) = (&viewport.window, &mut viewport.egui_winit) else {
-            return;
+        let visibility = {
+            let Some(viewport) = viewports.get(&ids.this) else {
+                return;
+            };
+            let paint_self = viewport_is_visible(viewport, false);
+            let descendant_visible = is_visible_descendant_with(viewports, ids.this, &|viewport| {
+                viewport_is_visible(viewport, false)
+            });
+            FrameVisibility::new(paint_self, descendant_visible)
         };
-        egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
+        if !visibility.run_ui {
+            return;
+        }
 
-        let mut input = egui_winit.take_egui_input(window);
+        let mut input = {
+            let Some(viewport) = viewports.get_mut(&ids.this) else {
+                return;
+            };
+            let (Some(window), Some(egui_winit)) = (&viewport.window, viewport.egui_winit.as_mut())
+            else {
+                return;
+            };
+            egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
+            egui_winit.take_egui_input(window)
+        };
+
         input.viewports = viewports
             .iter()
             .map(|(id, viewport)| (*id, viewport.info.clone()))
             .collect();
         input.time = Some(beginning.elapsed().as_secs_f64());
-        input
+        (input, visibility.paint_self)
     };
 
     let egui_ctx = shared.borrow().egui_ctx.clone();
@@ -1242,27 +1500,30 @@ fn render_immediate_viewport(
         return;
     };
 
-    {
-        profiling::scope!("set_window");
-        if let Err(err) = pollster::block_on(painter.set_window(ids.this, Some(Arc::clone(window))))
+    if paint_self {
         {
-            log::error!(
-                "when rendering viewport_id={:?}, set_window Error {err}",
-                ids.this
-            );
+            profiling::scope!("set_window");
+            if let Err(err) =
+                pollster::block_on(painter.set_window(ids.this, Some(Arc::clone(window))))
+            {
+                log::error!(
+                    "when rendering viewport_id={:?}, set_window Error {err}",
+                    ids.this
+                );
+            }
         }
-    }
 
-    let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
-    painter.paint_and_update_textures(
-        ids.this,
-        pixels_per_point,
-        [0.0, 0.0, 0.0, 0.0],
-        &clipped_primitives,
-        &mut viewport.pending_delta,
-        vec![],
-        window,
-    );
+        let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
+        painter.paint_and_update_textures(
+            ids.this,
+            pixels_per_point,
+            [0.0, 0.0, 0.0, 0.0],
+            &clipped_primitives,
+            &mut viewport.pending_delta,
+            vec![],
+            window,
+        );
+    }
 
     egui_winit.handle_platform_output(window, platform_output);
 
@@ -1361,6 +1622,7 @@ fn initialize_or_update_viewport<'a>(
         Entry::Vacant(entry) => {
             // New viewport:
             log::debug!("Creating new viewport {:?} ({:?})", ids.this, builder.title);
+            let app_visible = initial_app_visibility(ids.this, builder.visible);
             entry.insert(Viewport {
                 ids,
                 class,
@@ -1370,6 +1632,7 @@ fn initialize_or_update_viewport<'a>(
                 actions_requested: Vec::new(),
                 viewport_ui_cb,
                 window: None,
+                app_visible,
                 egui_winit: None,
                 pending_delta: Default::default(),
             })
@@ -1405,5 +1668,187 @@ fn initialize_or_update_viewport<'a>(
 
             entry.into_mut()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_viewport(id: ViewportId, parent: ViewportId) -> Viewport {
+        Viewport {
+            ids: ViewportIdPair::from_self_and_parent(id, parent),
+            class: if id == ViewportId::ROOT {
+                ViewportClass::Root
+            } else {
+                ViewportClass::Immediate
+            },
+            builder: Default::default(),
+            deferred_commands: Vec::new(),
+            info: Default::default(),
+            actions_requested: Vec::new(),
+            pending_delta: Default::default(),
+            viewport_ui_cb: None,
+            window: None,
+            app_visible: None,
+            egui_winit: None,
+        }
+    }
+
+    #[test]
+    fn hidden_root_runs_ui_for_visible_descendant_without_painting_root() {
+        let child = ViewportId::from_hash_of("visible-child");
+        let grandchild = ViewportId::from_hash_of("hidden-grandchild");
+        let mut viewports = Viewports::default();
+        viewports.insert(
+            ViewportId::ROOT,
+            test_viewport(ViewportId::ROOT, ViewportId::ROOT),
+        );
+        viewports.insert(child, test_viewport(child, ViewportId::ROOT));
+        viewports.insert(grandchild, test_viewport(grandchild, child));
+
+        let descendant_visible =
+            is_visible_descendant_with(&viewports, ViewportId::ROOT, &|viewport| {
+                viewport.ids.this == child
+            });
+        let visibility = FrameVisibility::new(false, descendant_visible);
+
+        assert!(visibility.run_ui);
+        assert!(!visibility.paint_self);
+        assert!(is_visible_descendant_with(
+            &viewports,
+            ViewportId::ROOT,
+            &|viewport| viewport.ids.this == grandchild,
+        ));
+        let no_visible_descendant =
+            is_visible_descendant_with(&viewports, ViewportId::ROOT, &|_: &Viewport| false);
+        assert!(!no_visible_descendant);
+        assert!(!FrameVisibility::new(false, no_visible_descendant).run_ui);
+    }
+
+    #[test]
+    fn visibility_honours_occlusion_hide_and_first_frame_reveal() {
+        assert!(!effective_viewport_visible(
+            Some(false),
+            None,
+            Some(true),
+            true
+        ));
+        assert!(!effective_viewport_visible(
+            Some(true),
+            Some(false),
+            Some(true),
+            false
+        ));
+        assert!(!effective_viewport_visible(
+            Some(true),
+            Some(false),
+            Some(true),
+            true
+        ));
+        assert!(!effective_viewport_visible(
+            Some(true),
+            None,
+            Some(false),
+            false
+        ));
+        assert!(effective_viewport_visible(
+            Some(true),
+            None,
+            Some(false),
+            true
+        ));
+        assert!(effective_viewport_visible(None, Some(true), None, false));
+        assert!(!effective_viewport_visible(None, Some(false), None, false));
+    }
+
+    #[test]
+    fn minimized_and_occluded_windows_are_not_paintable() {
+        // `apply_residency` takes a single `visible` flag, so this fold - what
+        // `ViewportInfo::visible()` reports, the app's own visibility command and the native
+        // window - is what decides it. A minimized or occluded window must stay unpaintable
+        // even when the app and the native window both say it is shown. The native window is
+        // the one input a unit test cannot build, so it is supplied here as `Some(true)`.
+        let minimized = egui::ViewportInfo {
+            minimized: Some(true),
+            ..Default::default()
+        };
+        let occluded = egui::ViewportInfo {
+            occluded: Some(true),
+            ..Default::default()
+        };
+        let shown = egui::ViewportInfo {
+            minimized: Some(false),
+            occluded: Some(false),
+            ..Default::default()
+        };
+
+        assert!(!effective_viewport_visible(
+            minimized.visible(),
+            None,
+            Some(true),
+            true
+        ));
+        assert!(!effective_viewport_visible(
+            occluded.visible(),
+            None,
+            Some(true),
+            true
+        ));
+        assert!(effective_viewport_visible(
+            shown.visible(),
+            None,
+            Some(true),
+            false
+        ));
+
+        // A viewport without a window cannot paint, whatever its info claims.
+        let mut viewport = test_viewport(ViewportId::ROOT, ViewportId::ROOT);
+        viewport.info = minimized;
+        assert!(!viewport_is_visible(&viewport, false));
+        assert!(!viewport_is_visible(&viewport, true));
+        viewport.info = shown;
+        assert!(!viewport_is_visible(&viewport, true));
+    }
+
+    #[test]
+    fn last_first_frame_visibility_command_wins() {
+        use egui::ViewportCommand::{Close, Visible};
+
+        assert!(first_frame_reveal_from_commands(&[]));
+        assert!(!first_frame_reveal_from_commands(&[Visible(false)]));
+        assert!(first_frame_reveal_from_commands(&[
+            Visible(false),
+            Visible(true)
+        ]));
+        assert!(!first_frame_reveal_from_commands(&[
+            Visible(true),
+            Close,
+            Visible(false)
+        ]));
+    }
+
+    #[test]
+    fn root_builder_visibility_is_not_treated_as_an_app_hide() {
+        let child = ViewportId::from_hash_of("builder-visible-child");
+
+        assert_eq!(initial_app_visibility(ViewportId::ROOT, Some(false)), None);
+        assert_eq!(initial_app_visibility(child, Some(false)), Some(false));
+        assert_eq!(initial_app_visibility(child, Some(true)), Some(true));
+    }
+
+    #[test]
+    fn deferred_visibility_commands_update_app_visibility() {
+        use egui::ViewportCommand::Visible;
+
+        let child = ViewportId::from_hash_of("deferred-visible-child");
+        let mut viewport = test_viewport(child, ViewportId::ROOT);
+        viewport.deferred_commands.push(Visible(false));
+
+        viewport.process_commands(&egui::Context::default(), vec![Visible(true)]);
+        assert_eq!(viewport.app_visible, Some(true));
+
+        viewport.process_commands(&egui::Context::default(), vec![Visible(false)]);
+        assert_eq!(viewport.app_visible, Some(false));
     }
 }

@@ -477,7 +477,7 @@ pub struct Texture {
 }
 
 /// Ways to configure [`Renderer`] during creation.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RendererOptions {
     /// Set the level of the multisampling anti-aliasing (MSAA).
     ///
@@ -685,6 +685,25 @@ impl Renderer {
         self.set_subpixel_background_luma(options.text_background_luma);
         self.set_subpixel_inverse_background_luma(options.text_inverse_background_luma);
         self.set_gray_text_gamma(options.color_transfer_function.render_time_exponents());
+    }
+
+    /// Whether this renderer's pipelines were created with `options`.
+    ///
+    /// [`crate::RenderState`]'s renderer slot is first-call-wins, so a second caller cannot
+    /// tell from the outside whether its own options are the ones in use. A `false` answer
+    /// means its options never reached a pipeline and never will.
+    ///
+    /// `msaa_samples` is compared normalized, because that is how the pipelines were built:
+    /// `0` and `1` both mean "no multisampling" and produce identical pipelines, so treating
+    /// them as different options would reject a caller whose options are in use.
+    pub fn was_created_with(&self, options: RendererOptions) -> bool {
+        fn normalized(options: RendererOptions) -> RendererOptions {
+            RendererOptions {
+                msaa_samples: options.msaa_samples.max(1),
+                ..options
+            }
+        }
+        normalized(self.options) == normalized(options)
     }
 
     /// Creates a renderer for a egui UI.
