@@ -218,7 +218,8 @@ pub(crate) struct GlyphAtlas {
 
 impl GlyphAtlas {
     pub fn new(options: TextOptions) -> Self {
-        let texture_width = options.max_texture_side.at_most(16 * 1024);
+        // CLEARCPU: upstream allows 16384, where the first rows alone take several megabytes.
+        let texture_width = options.max_texture_side.at_most(2048);
         let initial_height = 32; // Keep initial font atlas small, so it is fast to upload to GPU. This will expand as needed anyways.
         Self {
             atlas: TextureAtlas::new([texture_width, initial_height], options),
