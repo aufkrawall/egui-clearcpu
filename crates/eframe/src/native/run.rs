@@ -239,6 +239,12 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                     // See: https://github.com/emilk/egui/issues/5229
                     if is_invisible_or_minimized(&window) {
                         invisible_window_ids.push(*window_id);
+                    } else if let Some(due) = self.winit_app.next_frame_due(*window_id)
+                        && now < due
+                    {
+                        // CLEARCPU (#22): keep the repaint, just not before its slot.
+                        *repaint_time = due;
+                        return true;
                     } else {
                         self.last_invisible_repaint.remove(window_id);
                         log::trace!("request_redraw for {window_id:?}");
@@ -474,6 +480,47 @@ fn run_and_exit(event_loop: EventLoop<UserEvent>, winit_app: impl WinitApp) -> R
 
     log::debug!("winit event loop unexpectedly returned");
     Ok(())
+}
+
+// ----------------------------------------------------------------------------
+
+// CLEARCPU: the CPU renderer. Mirrors the glow pair below.
+
+#[cfg(feature = "software")]
+pub fn run_software(
+    app_name: &str,
+    mut native_options: epi::NativeOptions,
+    egui_ctx: Option<egui::Context>,
+    app_creator: epi::AppCreator<'_>,
+) -> Result {
+    use super::software_integration::SoftwareWinitApp;
+
+    #[cfg(not(target_os = "ios"))]
+    if native_options.run_and_return {
+        return with_event_loop(native_options, |event_loop, native_options| {
+            let mut app = SoftwareWinitApp::new(event_loop, app_name, native_options, app_creator);
+            app.set_egui_ctx(egui_ctx);
+            run_and_return(event_loop, app)
+        })?;
+    }
+
+    let event_loop = create_event_loop(&mut native_options)?;
+    let mut app = SoftwareWinitApp::new(&event_loop, app_name, native_options, app_creator);
+    app.set_egui_ctx(egui_ctx);
+    run_and_exit(event_loop, app)
+}
+
+#[cfg(feature = "software")]
+pub fn create_software<'a>(
+    app_name: &str,
+    native_options: epi::NativeOptions,
+    app_creator: epi::AppCreator<'a>,
+    event_loop: &EventLoop<UserEvent>,
+) -> impl ApplicationHandler<UserEvent> + 'a {
+    use super::software_integration::SoftwareWinitApp;
+
+    let app = SoftwareWinitApp::new(event_loop, app_name, native_options, app_creator);
+    WinitAppWrapper::new(app, true)
 }
 
 // ----------------------------------------------------------------------------
