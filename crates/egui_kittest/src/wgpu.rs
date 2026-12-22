@@ -164,6 +164,8 @@ impl crate::TestRenderer for WgpuTestRenderer {
         output: &egui::FullOutput,
     ) -> Result<RgbaImage, String> {
         let mut renderer = self.render_state.renderer.write();
+        let text_options = ctx.fonts(|fonts| *fonts.options());
+        renderer.set_text_options(&text_options);
 
         let mut encoder =
             self.render_state
