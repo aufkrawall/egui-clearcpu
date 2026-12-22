@@ -338,7 +338,7 @@ fn font_subpixel_after(was: bool, delta: &epaint::ImageDelta) -> bool {
 /// Whether this upload has to be converted to grayscale coverage.
 ///
 /// "The atlas is rasterized for per-channel coverage" and "this renderer can blend that" are
-/// two independent facts. The second is decided from a prediction ([`Renderer::new`] only builds
+/// two independent facts. The second is decided from a prediction (the renderer only builds
 /// the LCD pipeline when `supports_subpixel_text` allows it) and the backend can still refuse
 /// it, so an LCD atlas can arrive at a renderer that will draw it with the ordinary
 /// premultiplied blend. There its alpha of zero makes glyph texels invisible on a dark
@@ -479,7 +479,7 @@ pub struct Texture {
 }
 
 /// Ways to configure [`Renderer`] during creation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct RendererOptions {
     /// Set the level of the multisampling anti-aliasing (MSAA).
     ///
@@ -541,16 +541,25 @@ impl Default for RendererOptions {
     }
 }
 
-/// Renderer for a egui based GUI.
-pub struct Renderer {
-    pipeline: wgpu::RenderPipeline,
+struct Pipelines {
+    main: wgpu::RenderPipeline,
 
     /// Draws [`Primitive::Clear`]: overwrites the pixels inside the scissor rect with transparent
     /// black, without blending.
-    clear_pipeline: wgpu::RenderPipeline,
+    clear: wgpu::RenderPipeline,
+
     /// Draws the managed font atlas with per-channel dual-source blending, when the
     /// device, atlas contents and active text mode all allow it.
-    lcd_pipeline: Option<wgpu::RenderPipeline>,
+    lcd: Option<wgpu::RenderPipeline>,
+}
+
+/// Renderer for a egui based GUI.
+pub struct Renderer {
+    /// CLEARCPU (#16): compiled when first needed and not in [`Self::new`], so that a window
+    /// can show its background before. Compiling can take a few hundred milliseconds.
+    pipelines: Option<Pipelines>,
+    output_color_format: wgpu::TextureFormat,
+    uniform_bind_group_layout: wgpu::BindGroupLayout,
 
     /// Whether the managed font atlas this renderer was handed contains the zero-alpha LCD tag
     /// used by sub-pixel coverage. A full replacement recomputes this; partial glyph additions
@@ -613,36 +622,21 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    /// Whether the device advertises sub-pixel text through dual-source blending.
-    ///
-    /// Only the device half of the capability: [`Self::supports_subpixel_text`] additionally
-    /// requires the dual-source shader to validate, and [`Self::has_subpixel_pipeline`] reports
-    /// what was actually built. A caller that wants to tell an unsupported device from a
-    /// rejected pipeline asks this one.
-    ///
-    /// This is deliberately checked on the device rather than the adapter alone: a caller
-    /// may supply an existing `wgpu::Device`, and an adapter feature only matters if the
-    /// application actually requested it during device creation.
-    pub fn advertises_subpixel_text(device: &wgpu::Device) -> bool {
-        supports_subpixel_features(device.features())
-    }
-
     /// Whether the device and the shader can build an LCD pipeline.
     ///
-    /// Combines [`Self::advertises_subpixel_text`] with the deterministic validation of the
-    /// dual-source shader: true means the device and the shader can create the pipeline, not
-    /// that one will exist — the backend may still refuse it, which is what the error scopes in
-    /// [`Self::new`] and the painter's missing-pipeline report are for. It fails closed rather
-    /// than promising a blend the driver will not provide, and the backend's own compile result
-    /// is not knowable before the pipeline exists, so [`Self::has_subpixel_pipeline`] stays the
-    /// authoritative answer afterwards.
+    /// This checks the device and not only its adapter, because the feature has to be requested
+    /// when the device is created. True means the device and the shader can create the pipeline, not
+    /// that one will exist: the backend may still refuse it when it compiles the pipelines.
+    /// Then [`Self::has_subpixel_pipeline`] is the authoritative answer.
     pub fn supports_subpixel_text(device: &wgpu::Device) -> bool {
         subpixel_text_supported(device.features(), lcd_shader_validation().is_ok())
     }
 
-    /// Whether [`Self::new`] created the LCD pipeline on this renderer.
+    /// Whether this renderer has an LCD pipeline. Always false before the pipelines are compiled.
     pub fn has_subpixel_pipeline(&self) -> bool {
-        self.lcd_pipeline.is_some()
+        self.pipelines
+            .as_ref()
+            .is_some_and(|pipelines| pipelines.lcd.is_some())
     }
 
     /// Publish the atlas contract and the user's text-weight choice for the next frame.
@@ -697,26 +691,10 @@ impl Renderer {
         self.set_gray_text_gamma(options.color_transfer_function.render_time_exponents());
     }
 
-    /// Whether this renderer's pipelines were created with `options`.
-    ///
-    /// [`crate::RenderState`]'s renderer slot is first-call-wins, so a second caller cannot
-    /// tell from the outside whether its own options are the ones in use. A `false` answer
-    /// means its options never reached a pipeline and never will.
-    ///
-    /// `msaa_samples` is compared normalized, because that is how the pipelines were built:
-    /// `0` and `1` both mean "no multisampling" and produce identical pipelines, so treating
-    /// them as different options would reject a caller whose options are in use.
-    pub fn was_created_with(&self, options: RendererOptions) -> bool {
-        fn normalized(options: RendererOptions) -> RendererOptions {
-            RendererOptions {
-                msaa_samples: options.msaa_samples.max(1),
-                ..options
-            }
-        }
-        normalized(self.options) == normalized(options)
-    }
-
     /// Creates a renderer for a egui UI.
+    ///
+    /// The pipelines are compiled later, by the first [`Self::update_buffers`] or upload of a
+    /// sub-pixel font atlas.
     ///
     /// `output_color_format` should preferably be [`wgpu::TextureFormat::Rgba8Unorm`] or
     /// [`wgpu::TextureFormat::Bgra8Unorm`], i.e. in gamma-space.
@@ -726,15 +704,6 @@ impl Renderer {
         options: RendererOptions,
     ) -> Self {
         profiling::function_scope!();
-
-        let shader = wgpu::ShaderModuleDescriptor {
-            label: Some("egui"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("egui.wgsl"))),
-        };
-        let module = {
-            profiling::scope!("create_shader_module");
-            device.create_shader_module(shader)
-        };
 
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("egui_uniform_buffer"),
@@ -867,11 +836,75 @@ impl Renderer {
             })
         });
 
+        const VERTEX_BUFFER_START_CAPACITY: wgpu::BufferAddress =
+            (core::mem::size_of::<Vertex>() * 1024) as _;
+        const INDEX_BUFFER_START_CAPACITY: wgpu::BufferAddress =
+            (core::mem::size_of::<u32>() * 1024 * 3) as _;
+
+        Self {
+            pipelines: None,
+            output_color_format,
+            uniform_bind_group_layout,
+            font_atlas_has_subpixel: false,
+            lcd_atlas_degraded_warned: false,
+            subpixel_mode: epaint::text::SubpixelMode::Off,
+            subpixel_gamma: 1.8,
+            subpixel_contrast: 0.5,
+            subpixel_bg_luma: -1.0,
+            subpixel_inverse_bg_luma: -1.0,
+            gray_text_gamma: [0.0; 2],
+            vertex_buffer: SlicedBuffer {
+                buffer: create_vertex_buffer(device, VERTEX_BUFFER_START_CAPACITY),
+                slices: Vec::with_capacity(64),
+                capacity: VERTEX_BUFFER_START_CAPACITY,
+            },
+            index_buffer: SlicedBuffer {
+                buffer: create_index_buffer(device, INDEX_BUFFER_START_CAPACITY),
+                slices: Vec::with_capacity(64),
+                capacity: INDEX_BUFFER_START_CAPACITY,
+            },
+            uniform_buffer,
+            // Buffers on wgpu are zero initialized, so this is indeed its current state!
+            previous_uniform_buffer_content: UniformBuffer::zeroed(),
+            uniform_bind_group,
+            font_uniform_buffer,
+            font_uniform_bind_group,
+            texture_bind_group_layout,
+            texture_flag_buffers,
+            textures: HashMap::default(),
+            next_user_texture_id: 0,
+            samplers: HashMap::default(),
+            options,
+            callback_resources: CallbackResources::default(),
+        }
+    }
+
+    /// Compiles the pipelines, unless that already happened.
+    fn ensure_pipelines(&mut self, device: &wgpu::Device) {
+        if self.pipelines.is_some() {
+            return;
+        }
+
+        profiling::function_scope!();
+
+        let start = web_time::Instant::now();
+        let options = self.options;
+        let output_color_format = self.output_color_format;
+
+        let shader = wgpu::ShaderModuleDescriptor {
+            label: Some("egui"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("egui.wgsl"))),
+        };
+        let module = {
+            profiling::scope!("create_shader_module");
+            device.create_shader_module(shader)
+        };
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("egui_pipeline_layout"),
             bind_group_layouts: &[
-                Some(&uniform_bind_group_layout),
-                Some(&texture_bind_group_layout),
+                Some(&self.uniform_bind_group_layout),
+                Some(&self.texture_bind_group_layout),
             ],
             immediate_size: 0,
         });
@@ -988,11 +1021,6 @@ impl Renderer {
             })
         };
 
-        const VERTEX_BUFFER_START_CAPACITY: wgpu::BufferAddress =
-            (core::mem::size_of::<Vertex>() * 1024) as _;
-        const INDEX_BUFFER_START_CAPACITY: wgpu::BufferAddress =
-            (core::mem::size_of::<u32>() * 1024 * 3) as _;
-
         let linear_framebuffer = output_color_format.is_srgb();
         if linear_framebuffer {
             log::warn!(
@@ -1091,42 +1119,15 @@ impl Renderer {
             None
         };
 
-        Self {
-            pipeline,
-            clear_pipeline,
-            lcd_pipeline,
-            font_atlas_has_subpixel: false,
-            lcd_atlas_degraded_warned: false,
-            subpixel_mode: epaint::text::SubpixelMode::Off,
-            subpixel_gamma: 1.8,
-            subpixel_contrast: 0.5,
-            subpixel_bg_luma: -1.0,
-            subpixel_inverse_bg_luma: -1.0,
-            gray_text_gamma: [0.0; 2],
-            vertex_buffer: SlicedBuffer {
-                buffer: create_vertex_buffer(device, VERTEX_BUFFER_START_CAPACITY),
-                slices: Vec::with_capacity(64),
-                capacity: VERTEX_BUFFER_START_CAPACITY,
-            },
-            index_buffer: SlicedBuffer {
-                buffer: create_index_buffer(device, INDEX_BUFFER_START_CAPACITY),
-                slices: Vec::with_capacity(64),
-                capacity: INDEX_BUFFER_START_CAPACITY,
-            },
-            uniform_buffer,
-            // Buffers on wgpu are zero initialized, so this is indeed its current state!
-            previous_uniform_buffer_content: UniformBuffer::zeroed(),
-            uniform_bind_group,
-            font_uniform_buffer,
-            font_uniform_bind_group,
-            texture_bind_group_layout,
-            texture_flag_buffers,
-            textures: HashMap::default(),
-            next_user_texture_id: 0,
-            samplers: HashMap::default(),
-            options,
-            callback_resources: CallbackResources::default(),
-        }
+        self.pipelines = Some(Pipelines {
+            main: pipeline,
+            clear: clear_pipeline,
+            lcd: lcd_pipeline,
+        });
+        log::info!(
+            "Compiled the egui pipelines in {:.0} ms",
+            start.elapsed().as_secs_f32() * 1000.0
+        );
     }
 
     /// Executes the egui renderer onto an existing wgpu renderpass.
@@ -1146,6 +1147,11 @@ impl Renderer {
         screen_descriptor: &ScreenDescriptor,
     ) {
         profiling::function_scope!();
+
+        let pipelines = self
+            .pipelines
+            .as_ref()
+            .expect("You must call .update_buffers() before .render()");
 
         let pixels_per_point = screen_descriptor.pixels_per_point;
         let size_in_pixels = screen_descriptor.size_in_pixels;
@@ -1173,7 +1179,7 @@ impl Renderer {
                     0.0,
                     1.0,
                 );
-                render_pass.set_pipeline(&self.pipeline);
+                render_pass.set_pipeline(&pipelines.main);
                 render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
                 lcd_pipeline_set = false;
                 font_uniforms_set = false;
@@ -1210,7 +1216,7 @@ impl Renderer {
                         .expect("You must call .update_buffers() before .render()");
 
                     if let Some(Texture { bind_group, .. }) = self.textures.get(&mesh.texture_id) {
-                        let lcd_pipeline = self.lcd_pipeline.as_ref().filter(|_| {
+                        let lcd_pipeline = pipelines.lcd.as_ref().filter(|_| {
                             if mesh.texture_id != epaint::TextureId::default()
                                 || !self.font_atlas_has_subpixel
                                 || self.subpixel_mode.is_off()
@@ -1230,7 +1236,7 @@ impl Renderer {
                             )
                         });
                         if lcd_pipeline.is_some() != lcd_pipeline_set {
-                            render_pass.set_pipeline(lcd_pipeline.unwrap_or(&self.pipeline));
+                            render_pass.set_pipeline(lcd_pipeline.unwrap_or(&pipelines.main));
                             lcd_pipeline_set = lcd_pipeline.is_some();
                         }
                         let font_atlas = mesh.texture_id == epaint::TextureId::default();
@@ -1311,7 +1317,7 @@ impl Renderer {
                     );
                     if rect.width > 0 && rect.height > 0 {
                         render_pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
-                        render_pass.set_pipeline(&self.clear_pipeline);
+                        render_pass.set_pipeline(&pipelines.clear);
                         render_pass.draw(0..3, 0..1);
                         needs_reset = true;
                     }
@@ -1358,7 +1364,10 @@ impl Renderer {
         // channel, so uploading them as they are would draw their zero alpha with the ordinary
         // premultiplied blend: invisible on a dark background, additive on a light one. Upload
         // mean coverage instead, so unsupported devices get ordinary antialiased text.
-        let lcd_pipeline_present = self.lcd_pipeline.is_some();
+        if id == epaint::TextureId::default() && self.font_atlas_has_subpixel {
+            self.ensure_pipelines(device);
+        }
+        let lcd_pipeline_present = self.has_subpixel_pipeline();
         let degrade_lcd =
             atlas_upload_needs_grayscale(id, lcd_pipeline_present, self.font_atlas_has_subpixel);
         let data_color32: Cow<'_, [epaint::Color32]> = if degrade_lcd {
@@ -1699,6 +1708,8 @@ impl Renderer {
         screen_descriptor: &ScreenDescriptor,
     ) -> Vec<wgpu::CommandBuffer> {
         profiling::function_scope!();
+
+        self.ensure_pipelines(device);
 
         let screen_size_in_points = screen_descriptor.screen_size_in_points();
 
@@ -2294,8 +2305,8 @@ mod tests {
             core::mem::offset_of!(UniformBuffer, subpixel_inverse_bg_luma),
             44
         );
-        assert_eq!(std::mem::size_of::<UniformBuffer>(), 48);
-        assert!(std::mem::size_of::<UniformBuffer>().is_multiple_of(16));
+        assert_eq!(core::mem::size_of::<UniformBuffer>(), 48);
+        assert!(core::mem::size_of::<UniformBuffer>().is_multiple_of(16));
     }
 
     #[test]

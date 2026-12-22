@@ -47,9 +47,6 @@ pub struct WgpuWinitApp<'app> {
     app_name: String,
     native_options: NativeOptions,
 
-    /// When the event loop was created, for the first-reveal latency log.
-    event_loop_started: Instant,
-
     /// Set at initialization, then taken and set to `None` in `init_run_state`.
     app_creator: Option<AppCreator<'app>>,
 
@@ -160,7 +157,6 @@ impl<'app> WgpuWinitApp<'app> {
             repaint_proxy: Arc::new(Mutex::new(event_loop.create_proxy())),
             app_name: app_name.to_owned(),
             native_options,
-            event_loop_started: Instant::now(),
             running: None,
             app_creator: Some(app_creator),
             egui_ctx,
@@ -287,7 +283,7 @@ impl<'app> WgpuWinitApp<'app> {
 
         let wgpu_render_state = painter.render_state();
 
-        let mut integration = EpiIntegration::new(
+        let integration = EpiIntegration::new(
             egui_ctx.clone(),
             &window,
             &self.app_name,
@@ -299,10 +295,6 @@ impl<'app> WgpuWinitApp<'app> {
             None,
             wgpu_render_state.clone(),
         );
-
-        // The device was created above, so report the reveal latency from the event loop
-        // instead of from here.
-        integration.note_event_loop_start(self.event_loop_started);
 
         {
             let event_loop_proxy = Arc::clone(&self.repaint_proxy);
@@ -943,31 +935,12 @@ impl WgpuWinitRunning<'_> {
 
         let mut first_frame_reveal_in_progress = false;
         let vsync_secs = if should_present {
-            // Building the pipelines is most of the time between "the window exists" and "the
-            // window shows something". Present one cleared frame in the app's own background
-            // colour and reveal the window through it, so that wait happens with the themed
-            // background on screen instead of a white or stale window.
-            //
-            // A cleared frame can only reveal a window that is not on screen yet, so it is
-            // gated on that reveal itself: it runs once, before the first reveal, and never
-            // again. A restore of an already-visible window paints the real ui in this frame,
-            // even when the device was torn down and rebuilt while it was hidden. A failed or
-            // skipped primer only costs this frame's head start.
-            if is_first_reveal && painter.needs_primer(egui::ViewportId::ROOT) {
-                profiling::scope!("reveal_primer");
+            // CLEARCPU (#16): compiling the pipelines can take a few hundred milliseconds, so
+            // show the window with its background first.
+            if is_first_reveal {
                 let clear_color = app.clear_color(&egui_ctx.global_style().visuals);
-                match painter.present_clear(viewport_id, clear_color, window) {
-                    // Only a frame that actually reached the screen may reveal the window.
-                    // Anything else would show the uninitialised backbuffer this cleared
-                    // frame exists to replace, and the reveal is a one-time decision.
-                    Ok(true) => integration.post_rendering(window, reveal_first_frame),
-                    Ok(false) => {
-                        log::debug!(
-                            "The cleared primer frame was not presented; revealing with content"
-                        );
-                    }
-                    // No cleared frame on screen, so the paint below reveals with content.
-                    Err(err) => log::debug!("Presenting the cleared primer frame failed: {err}"),
+                if painter.present_clear(viewport_id, clear_color, window) {
+                    integration.post_rendering(window, reveal_first_frame);
                 }
             }
 
