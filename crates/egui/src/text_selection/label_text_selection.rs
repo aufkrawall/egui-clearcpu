@@ -141,6 +141,9 @@ struct ViewportLabelSelectionState {
     /// Should we report the selection with [`crate::OutputCommand::TextSelectionSettled`] at the end of this pass?
     report_selection: bool,
 
+    /// CLEARCPU: all selected text as of the last completed pass.
+    selected_text: String,
+
     /// Painted selections this frame.
     ///
     /// Kept so we can undo a bad selection visualization if we don't see both ends of the selection this frame.
@@ -162,6 +165,7 @@ impl Default for ViewportLabelSelectionState {
             last_copied_galley_rect: Default::default(),
             selection_is_dirty: Default::default(),
             report_selection: Default::default(),
+            selected_text: Default::default(),
             painted_selections: Default::default(),
         }
     }
@@ -200,6 +204,40 @@ impl LabelSelectionState {
     /// Clear all label text selections in all viewports.
     pub fn clear_selection(&mut self) {
         self.states.clear();
+    }
+
+    /// Returns the currently selected label text in the current viewport, if any.
+    pub fn active_selection(ctx: &Context) -> Option<String> {
+        let plugin = ctx.plugin::<Self>();
+        let state = plugin.lock();
+        let viewport_state = state.states.get(&ctx.viewport_id())?;
+        if viewport_state.selection.is_some() && !viewport_state.selected_text.is_empty() {
+            Some(viewport_state.selected_text.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Select all text in a specific label widget.
+    pub fn select_all_in_widget(ctx: &Context, layer_id: LayerId, widget_id: Id) {
+        let plugin = ctx.plugin::<Self>();
+        let mut state = plugin.lock();
+        let viewport_state = state.states.entry(ctx.viewport_id()).or_default();
+        viewport_state.selection = Some(CurrentSelection {
+            layer_id,
+            primary: WidgetTextCursor {
+                widget_id,
+                ccursor: CCursor::new(0),
+                pos: Pos2::ZERO,
+            },
+            secondary: WidgetTextCursor {
+                widget_id,
+                ccursor: CCursor::new(usize::MAX),
+                pos: Pos2::ZERO,
+            },
+        });
+        viewport_state.selection_is_dirty = true;
+        ctx.request_repaint();
     }
 
     /// Handle text selection state for a label or similar widget.
@@ -309,7 +347,13 @@ impl ViewportLabelSelectionState {
         }
 
         let pressed_escape = ui.input(|i| i.key_pressed(crate::Key::Escape));
-        let clicked_something_else = ui.input(|i| i.pointer.any_pressed()) && !self.any_hovered;
+        // CLEARCPU: Only a primary click outside hovered labels (and outside any open
+        // context menu / popup) deselects text. Right clicking or clicking inside a popup
+        // must not clear the selection.
+        let clicked_something_else = ui
+            .input(|i| i.pointer.button_pressed(crate::PointerButton::Primary))
+            && !self.any_hovered
+            && !ui.ctx().any_popup_open();
         let delected_everything = pressed_escape || clicked_something_else;
 
         if delected_everything {
@@ -321,6 +365,7 @@ impl ViewportLabelSelectionState {
         }
 
         let text_to_copy = core::mem::take(&mut self.text_to_copy);
+        self.selected_text.clone_from(&text_to_copy);
         if self.report_selection {
             self.selection_is_dirty = false;
             if !text_to_copy.is_empty() {
@@ -514,7 +559,8 @@ impl ViewportLabelSelectionState {
                     WidgetTextCursor::new(response.id, new_primary, global_from_galley, galley);
 
                 // We don't want the latency of `drag_started`.
-                let drag_started = ui.input(|i| i.pointer.any_pressed());
+                let drag_started =
+                    ui.input(|i| i.pointer.button_pressed(crate::PointerButton::Primary));
                 if drag_started {
                     if selection.layer_id == response.layer_id {
                         if ui.input(|i| i.modifiers.shift) {
@@ -646,7 +692,8 @@ impl ViewportLabelSelectionState {
         }
 
         self.any_hovered |= response.hovered();
-        self.is_dragging |= response.is_pointer_button_down_on(); // we don't want the initial latency of drag vs click decision
+        self.is_dragging |=
+            response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()); // we don't want the initial latency of drag vs click decision
 
         let old_selection = self.selection;
 
@@ -722,9 +769,8 @@ impl ViewportLabelSelectionState {
                 self.granular_drag = None;
             }
 
-            if got_copy_event(ui.ctx()) || self.report_selection {
-                self.copy_text(galley_rect, galley, &cursor_range);
-            }
+            // CLEARCPU: collected in every pass, for `LabelSelectionState::active_selection`.
+            self.copy_text(galley_rect, galley, &cursor_range);
 
             cursor_state.set_char_range(Some(cursor_range));
         }
@@ -940,5 +986,55 @@ mod tests {
             "the selection must be cleared when its labels disappear from the same viewport"
         );
         output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn select_all_in_widget_and_active_selection_extracts_text() {
+        let ctx = Context::default();
+        let text = "Hello world";
+        let mut widget_id = Id::NULL;
+
+        // First pass: render the label and capture its widget_id
+        let output = ctx.run_ui(RawInput::default(), |ui| {
+            let resp = ui.label(text);
+            widget_id = resp.id;
+        });
+        output.drop_without_applying_deltas();
+
+        // Trigger select all on the widget
+        LabelSelectionState::select_all_in_widget(&ctx, LayerId::background(), widget_id);
+
+        // Second pass: the label processes the selection and accumulates selected text
+        let output = ctx.run_ui(RawInput::default(), |ui| {
+            ui.label(text);
+        });
+        output.drop_without_applying_deltas();
+
+        assert_eq!(
+            LabelSelectionState::active_selection(&ctx),
+            Some(text.to_owned()),
+            "active_selection must contain the label text after select_all_in_widget"
+        );
+
+        // Secondary click must NOT clear the selection
+        let mut secondary_click_input = RawInput::default();
+        secondary_click_input
+            .events
+            .push(crate::Event::PointerButton {
+                pos: Pos2::new(10.0, 10.0),
+                button: crate::PointerButton::Secondary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+        let output = ctx.run_ui(secondary_click_input, |ui| {
+            ui.label(text);
+        });
+        output.drop_without_applying_deltas();
+
+        assert_eq!(
+            LabelSelectionState::active_selection(&ctx),
+            Some(text.to_owned()),
+            "secondary click must not clear label selection"
+        );
     }
 }
