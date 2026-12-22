@@ -27,9 +27,14 @@ mod macos_scroll_momentum;
 pub mod clipboard;
 #[cfg(not(target_arch = "wasm32"))]
 mod dropped_file;
+mod input_pacing;
 mod safe_area;
 mod window_settings;
 
+pub use input_pacing::{
+    PointerMoveStats, WheelRepaintStats, clear_pointer_stable_rect, pointer_move_stats_take,
+    set_pointer_stable_rect, wheel_repaint_stats_take,
+};
 pub use window_settings::{WindowGeometry, WindowSettings};
 
 use raw_window_handle::HasDisplayHandle;
@@ -83,626 +88,6 @@ pub struct EventResponse {
 
 // ----------------------------------------------------------------------------
 
-/// CLEARCPU (#10): repaint throttle for `CursorMoved` events.
-///
-/// Upstream repaints on every pointer move, so a mouse reporting at up to 1 kHz
-/// drives a full UI pass (layout, tessellation, paint) per report. Hover
-/// visuals only need to update at the display refresh rate, so moves that
-/// arrive faster than `min_interval` are coalesced: the first move repaints
-/// immediately, later moves within the window arm one trailing repaint (via
-/// `Context::request_repaint_after_for`) so the final pointer position is
-/// always painted. Moves whose position in points did not change at all
-/// (sub-point jitter) are skipped entirely, and moves while a pointer button
-/// is down or egui is using the pointer (drags, text selection) always
-/// repaint immediately.
-#[derive(Default)]
-struct PointerMoveThrottle {
-    /// When the last immediate pointer-move repaint was requested.
-    last_move_repaint: Option<web_time::Instant>,
-    /// Scheduled time of the armed trailing repaint, if any.
-    trailing_at: Option<web_time::Instant>,
-}
-
-/// What to do about the repaint for a `CursorMoved` event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MoveRepaint {
-    /// Request a repaint now.
-    Now,
-    /// Do not repaint now; arm a repaint after this delay (once per window).
-    After(web_time::Duration),
-    /// Do not repaint at all.
-    Skip,
-}
-
-impl PointerMoveThrottle {
-    fn has_armed_trailing(&self, now: web_time::Instant) -> bool {
-        self.trailing_at.is_some_and(|trailing| now < trailing)
-    }
-
-    fn plan(
-        &mut self,
-        now: web_time::Instant,
-        pos_changed: bool,
-        min_interval: web_time::Duration,
-        pointer_active: bool,
-    ) -> MoveRepaint {
-        if pointer_active {
-            self.last_move_repaint = Some(now);
-            self.trailing_at = None;
-            return MoveRepaint::Now;
-        }
-        if !pos_changed {
-            return MoveRepaint::Skip;
-        }
-        if let Some(trailing) = self.trailing_at
-            && now < trailing
-        {
-            // A trailing repaint is already armed and will paint this position.
-            return MoveRepaint::Skip;
-        }
-        if let Some(last) = self.last_move_repaint
-            && let Some(next_allowed) = last.checked_add(min_interval)
-            && now < next_allowed
-        {
-            self.trailing_at = Some(next_allowed);
-            return MoveRepaint::After(next_allowed - now);
-        }
-        self.last_move_repaint = Some(now);
-        self.trailing_at = None;
-        MoveRepaint::Now
-    }
-}
-
-/// CLEARCPU (#14): batches discrete wheel deltas while preserving their
-/// unit, modifiers, phase and position relative to other input.
-///
-/// Only adjacent `Line`/`Move` events with identical modifiers are summed.
-/// Pixel deltas stay as individual events because egui uses their per-event
-/// magnitude to distinguish smooth touchpad scrolling from discrete wheels.
-#[derive(Default)]
-struct WheelEventBuffer {
-    pending_line: Option<PendingLineWheel>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct PendingLineWheel {
-    delta: Vec2,
-    source: egui::MouseWheelSource,
-    modifiers: egui::Modifiers,
-}
-
-impl WheelEventBuffer {
-    fn push(
-        &mut self,
-        events: &mut Vec<egui::Event>,
-        unit: egui::MouseWheelUnit,
-        delta: Vec2,
-        phase: egui::TouchPhase,
-        source: egui::MouseWheelSource,
-        modifiers: egui::Modifiers,
-    ) {
-        if unit == egui::MouseWheelUnit::Line && phase == egui::TouchPhase::Move {
-            if let Some(pending) = self.pending_line.as_mut()
-                && pending.modifiers == modifiers
-                && pending.source == source
-            {
-                pending.delta += delta;
-                return;
-            }
-            self.flush(events);
-            self.pending_line = Some(PendingLineWheel {
-                delta,
-                source,
-                modifiers,
-            });
-        } else {
-            self.flush(events);
-            events.push(egui::Event::MouseWheel {
-                unit,
-                delta,
-                phase,
-                source,
-                modifiers,
-            });
-        }
-    }
-
-    fn flush(&mut self, events: &mut Vec<egui::Event>) {
-        if let Some(pending) = self.pending_line.take() {
-            events.push(egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Line,
-                delta: pending.delta,
-                phase: egui::TouchPhase::Move,
-                source: pending.source,
-                modifiers: pending.modifiers,
-            });
-        }
-    }
-}
-
-/// CLEARCPU (#14): cadence for wheel repaints.
-///
-/// The first wheel event repaints immediately. Further events before the
-/// next display refresh are accumulated in `WheelEventBuffer` and one
-/// trailing repaint is armed. `note_frame` starts the next cadence from the
-/// frame that actually delivered wheel input, so a timer firing just after a
-/// frame cannot immediately schedule another one.
-#[derive(Default)]
-struct WheelRepaintThrottle {
-    last_repaint: Option<web_time::Instant>,
-    trailing_at: Option<web_time::Instant>,
-    events_since_take: bool,
-    events: WheelEventBuffer,
-}
-
-/// What to do about the repaint for a `MouseWheel` event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WheelRepaint {
-    /// Request a repaint now and flush the accumulated line delta.
-    Now,
-    /// Arm one trailing repaint after this delay.
-    After(web_time::Duration),
-    /// Coalesce into an already armed repaint.
-    Coalesced,
-    /// The event did not change the scroll delta (for example a zero-delta
-    /// `Move`), so keep it for the next frame but do not create one. An
-    /// expired trailing token that still holds a *nonzero* line delta is
-    /// resolved before this, so a dropped token cannot strand that delta; a
-    /// report with nothing to rescue stays here.
-    Skip,
-}
-
-impl WheelRepaintThrottle {
-    fn push(
-        &mut self,
-        events: &mut Vec<egui::Event>,
-        unit: egui::MouseWheelUnit,
-        delta: Vec2,
-        phase: egui::TouchPhase,
-        source: egui::MouseWheelSource,
-        modifiers: egui::Modifiers,
-    ) {
-        self.events
-            .push(events, unit, delta, phase, source, modifiers);
-        self.events_since_take = true;
-    }
-
-    fn flush(&mut self, events: &mut Vec<egui::Event>) {
-        self.events.flush(events);
-    }
-
-    fn plan(
-        &mut self,
-        now: web_time::Instant,
-        min_interval: web_time::Duration,
-        wants_repaint: bool,
-    ) -> WheelRepaint {
-        // CLEARCPU (#14): an expired trailing token means the frame that
-        // was going to deliver the queued delta never ran. Resolve it even
-        // for an event that needs no repaint of its own, otherwise a
-        // zero-delta report would leave the queued delta to be delivered by
-        // some unrelated later frame — as a bare scroll with nothing before
-        // it.
-        //
-        // Only when a *nonzero* delta is actually queued. `push` runs before
-        // `plan` and a zero-delta Line/Move report opens a pending entry of its
-        // own, so `pending_line.is_some()` would be true for the very report
-        // this guard is about: taking the repaint then would advance
-        // `last_repaint` and push the next real notch out by up to one display
-        // interval, with no delta rescued in return.
-        let trailing_lost = self
-            .trailing_at
-            .is_some_and(|trailing_at| now >= trailing_at)
-            && self
-                .events
-                .pending_line
-                .is_some_and(|pending| pending.delta != Vec2::ZERO);
-        if !wants_repaint && !trailing_lost {
-            return WheelRepaint::Skip;
-        }
-        if let Some(trailing_at) = self.trailing_at {
-            // A repaint is already pending and will take the input queued so
-            // far.
-            if now < trailing_at {
-                return WheelRepaint::Coalesced;
-            }
-            // The callback can be dropped as outdated by eframe, and an event
-            // can arrive between the deadline and the event-loop turn that
-            // delivers that frame. Do not let the lost token wedge every
-            // later wheel event in Coalesced: request the frame ourselves.
-            // eframe's `RepaintNext` replaces the armed deadline, so the stale
-            // token cannot fire a second time.
-            self.trailing_at = None;
-        }
-        if let Some(last) = self.last_repaint
-            && let Some(next_allowed) = last.checked_add(min_interval)
-            && now < next_allowed
-        {
-            self.trailing_at = Some(next_allowed);
-            return WheelRepaint::After(next_allowed - now);
-        }
-        self.last_repaint = Some(now);
-        self.trailing_at = None;
-        WheelRepaint::Now
-    }
-
-    fn take_frame_marker(&mut self) -> bool {
-        core::mem::take(&mut self.events_since_take)
-    }
-
-    fn note_frame(&mut self, now: web_time::Instant, delivered_wheel: bool) {
-        if delivered_wheel {
-            self.last_repaint = Some(now);
-            self.trailing_at = None;
-        }
-    }
-}
-
-/// CLEARCPU (#10): per-decision counters for `WindowEvent::CursorMoved`, for an
-/// app's own diagnostics.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PointerMoveStats {
-    pub total_moves: u64,
-    pub skipped_dup_pos: u64,
-    pub skipped_coalesced: u64,
-    pub skipped_same_target: u64,
-    pub vetoed_by_stable_rect: u64,
-    pub repaint_now: u64,
-    pub trailing_armed: u64,
-    pub pointer_active_now: u64,
-}
-
-#[derive(Default)]
-struct AtomicPointerMoveStats {
-    total_moves: core::sync::atomic::AtomicU64,
-    skipped_dup_pos: core::sync::atomic::AtomicU64,
-    skipped_coalesced: core::sync::atomic::AtomicU64,
-    skipped_same_target: core::sync::atomic::AtomicU64,
-    vetoed_by_stable_rect: core::sync::atomic::AtomicU64,
-    repaint_now: core::sync::atomic::AtomicU64,
-    trailing_armed: core::sync::atomic::AtomicU64,
-    pointer_active_now: core::sync::atomic::AtomicU64,
-}
-
-impl AtomicPointerMoveStats {
-    fn take(&self) -> PointerMoveStats {
-        use core::sync::atomic::Ordering::Relaxed;
-        PointerMoveStats {
-            total_moves: self.total_moves.swap(0, Relaxed),
-            skipped_dup_pos: self.skipped_dup_pos.swap(0, Relaxed),
-            skipped_coalesced: self.skipped_coalesced.swap(0, Relaxed),
-            skipped_same_target: self.skipped_same_target.swap(0, Relaxed),
-            vetoed_by_stable_rect: self.vetoed_by_stable_rect.swap(0, Relaxed),
-            repaint_now: self.repaint_now.swap(0, Relaxed),
-            trailing_armed: self.trailing_armed.swap(0, Relaxed),
-            pointer_active_now: self.pointer_active_now.swap(0, Relaxed),
-        }
-    }
-}
-
-static POINTER_MOVE_STATS: AtomicPointerMoveStats = AtomicPointerMoveStats {
-    total_moves: core::sync::atomic::AtomicU64::new(0),
-    skipped_dup_pos: core::sync::atomic::AtomicU64::new(0),
-    skipped_coalesced: core::sync::atomic::AtomicU64::new(0),
-    skipped_same_target: core::sync::atomic::AtomicU64::new(0),
-    vetoed_by_stable_rect: core::sync::atomic::AtomicU64::new(0),
-    repaint_now: core::sync::atomic::AtomicU64::new(0),
-    trailing_armed: core::sync::atomic::AtomicU64::new(0),
-    pointer_active_now: core::sync::atomic::AtomicU64::new(0),
-};
-
-/// CLEARCPU (#10): take and reset accumulated `CursorMoved` decision counts.
-pub fn pointer_move_stats_take() -> PointerMoveStats {
-    POINTER_MOVE_STATS.take()
-}
-
-/// CLEARCPU (#14): wheel repaint counters, for an app's own
-/// diagnostics.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WheelRepaintStats {
-    /// Every wheel event observed, including zero-delta moves.
-    pub wheel_events: u64,
-    /// Non-zero events delivered by a later frame instead of requesting one
-    /// immediately.
-    pub coalesced_events: u64,
-    /// Wheel events that requested an immediate repaint.
-    pub immediate_repaints: u64,
-    /// Trailing repaint requests armed.
-    pub trailing_repaints: u64,
-}
-
-#[derive(Default)]
-struct AtomicWheelRepaintStats {
-    wheel_events: core::sync::atomic::AtomicU64,
-    coalesced_events: core::sync::atomic::AtomicU64,
-    immediate_repaints: core::sync::atomic::AtomicU64,
-    trailing_repaints: core::sync::atomic::AtomicU64,
-}
-
-impl AtomicWheelRepaintStats {
-    fn take(&self) -> WheelRepaintStats {
-        use core::sync::atomic::Ordering::Relaxed;
-        WheelRepaintStats {
-            wheel_events: self.wheel_events.swap(0, Relaxed),
-            coalesced_events: self.coalesced_events.swap(0, Relaxed),
-            immediate_repaints: self.immediate_repaints.swap(0, Relaxed),
-            trailing_repaints: self.trailing_repaints.swap(0, Relaxed),
-        }
-    }
-}
-
-static WHEEL_REPAINT_STATS: AtomicWheelRepaintStats = AtomicWheelRepaintStats {
-    wheel_events: core::sync::atomic::AtomicU64::new(0),
-    coalesced_events: core::sync::atomic::AtomicU64::new(0),
-    immediate_repaints: core::sync::atomic::AtomicU64::new(0),
-    trailing_repaints: core::sync::atomic::AtomicU64::new(0),
-};
-
-/// CLEARCPU (#14): take and reset wheel repaint counters.
-pub fn wheel_repaint_stats_take() -> WheelRepaintStats {
-    WHEEL_REPAINT_STATS.take()
-}
-
-const INTERVAL_CACHE_TTL: web_time::Duration = web_time::Duration::from_secs(2);
-
-fn interval_cache_valid(
-    cached: Option<(web_time::Duration, web_time::Instant)>,
-    now: web_time::Instant,
-) -> Option<web_time::Duration> {
-    let (interval, cached_at) = cached?;
-    (now.saturating_duration_since(cached_at) < INTERVAL_CACHE_TTL).then_some(interval)
-}
-
-fn invalidates_interval_cache(event: &winit::event::WindowEvent) -> bool {
-    use winit::event::WindowEvent;
-    matches!(
-        event,
-        WindowEvent::Moved(_)
-            | WindowEvent::Resized(_)
-            | WindowEvent::ScaleFactorChanged { .. }
-            | WindowEvent::Focused(true)
-    )
-}
-
-/// CLEARCPU (#10/#14): lowest monitor refresh rate treated as a frame cadence, in
-/// millihertz.
-///
-/// Win32 reports `dmDisplayFrequency == 1` for "use the hardware default" (RDP sessions,
-/// virtual displays, some projectors) and winit passes that through as 1 000 mHz. One second
-/// is not a frame period: `#14` paces wheel repaints with this interval, so scrolling would
-/// advance one notch per second, and it also reaches `RawInput::predicted_dt`, where
-/// `Context::request_repaint_after` subtracts one predicted frame from *every* widget delay
-/// and collapses them all to zero — an immediate-repaint loop. 20 Hz is below any real panel
-/// and above the sentinel.
-const MIN_PLAUSIBLE_REFRESH_MILLIHERTZ: u32 = 20_000;
-
-/// The display cadence `millihertz` describes, or `None` when it is not a plausible one.
-///
-/// Pure so the plausibility floor stays testable without a window.
-fn refresh_interval(millihertz: Option<u32>) -> Option<web_time::Duration> {
-    millihertz
-        .filter(|millihertz| *millihertz >= MIN_PLAUSIBLE_REFRESH_MILLIHERTZ)
-        .map(|millihertz| web_time::Duration::from_secs_f64(1000.0 / f64::from(millihertz)))
-}
-
-/// CLEARCPU (#10/#14): minimum interval between input-driven repaints —
-/// one display refresh period, falling back to 60 Hz and clamped to at least
-/// 2 ms.
-fn input_repaint_min_interval(window: &Window) -> web_time::Duration {
-    let from_refresh = refresh_interval(
-        window
-            .current_monitor()
-            .and_then(|monitor| monitor.refresh_rate_millihertz()),
-    );
-    from_refresh
-        .unwrap_or_else(|| web_time::Duration::from_secs_f64(1.0 / 60.0))
-        .max(web_time::Duration::from_millis(2))
-}
-
-/// CLEARCPU (#10): id of the per-frame sub-widget stable rect.
-///
-/// An app sets this via [`set_pointer_stable_rect`] when the widget under the
-/// pointer paints something whose output does not change while the pointer
-/// stays inside that rect (for example a single table cell whose tooltip
-/// differs from neighbouring cells in the same row). Pass `Rect::NOTHING` for
-/// visuals that track every pointer position continuously (e.g. chart hover
-/// readouts). Cleared at the start of every frame with
-/// [`clear_pointer_stable_rect`].
-pub const POINTER_STABLE_RECT: &str = "egui-winit/pointer-stable-rect";
-
-/// CLEARCPU (#10): declare a sub-widget region in points where pointer
-/// moves cannot change the current hover output. Repeated calls within the
-/// same frame intersect with the already-recorded rect.
-pub fn set_pointer_stable_rect(ctx: &egui::Context, rect: egui::Rect) {
-    let id = egui::Id::unique(POINTER_STABLE_RECT);
-    ctx.data_mut(|d| {
-        let existing = d.get_temp::<Option<egui::Rect>>(id).flatten();
-        let next = match existing {
-            Some(prev) => prev.intersect(rect),
-            None => rect,
-        };
-        d.insert_temp::<Option<egui::Rect>>(id, Some(next));
-    });
-}
-
-/// CLEARCPU (#10): clear the stable rect set by [`set_pointer_stable_rect`].
-pub fn clear_pointer_stable_rect(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.remove_temp::<Option<egui::Rect>>(egui::Id::unique(POINTER_STABLE_RECT)));
-}
-
-fn pointer_stable_rect_vetoes(ctx: &egui::Context, pos: egui::Pos2) -> bool {
-    ctx.data(|d| d.get_temp::<Option<egui::Rect>>(egui::Id::unique(POINTER_STABLE_RECT)))
-        .flatten()
-        .is_some_and(|rect| !rect.contains(pos))
-}
-
-/// Signature of the widgets that determine egui's hover and interact-radius
-/// highlights (`contains_pointer`, `click`, `drag` in `interaction::interact`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct HoverSignature {
-    contains_pointer: Vec<egui::Id>,
-    click: Option<egui::Id>,
-    drag: Option<egui::Id>,
-}
-
-impl HoverSignature {
-    fn fill_from(&mut self, hits: &egui::WidgetHits) {
-        self.contains_pointer.clear();
-        self.contains_pointer
-            .extend(hits.contains_pointer.iter().map(|widget| widget.id));
-        self.click = hits.click.map(|widget| widget.id);
-        self.drag = hits.drag.map(|widget| widget.id);
-    }
-}
-
-#[derive(Default)]
-struct HoverTargetCache {
-    pass_nr: u64,
-    last_pos: Option<egui::Pos2>,
-    last_sig: HoverSignature,
-    scratch_sig: HoverSignature,
-}
-
-/// CLEARCPU (#10): would the hover/interact targets under `new_pos` differ
-/// from those under the pointer position of the last completed pass? Compares
-/// `contains_pointer`, `click`, and `drag` (so approaching within
-/// `interact_radius` is detected) and caches the last pass's signature per
-/// `(pass_nr, last_pos)`.
-fn hover_target_changed(
-    ctx: &egui::Context,
-    cache: &mut HoverTargetCache,
-    new_pos: egui::Pos2,
-) -> bool {
-    let Some(last_pos) = ctx.pointer_latest_pos() else {
-        return true;
-    };
-    let pass_nr = ctx.cumulative_pass_nr();
-    if cache.pass_nr != pass_nr || cache.last_pos != Some(last_pos) {
-        let last_hits = ctx.hit_test_last_pass(last_pos);
-        cache.last_sig.fill_from(&last_hits);
-        cache.pass_nr = pass_nr;
-        cache.last_pos = Some(last_pos);
-    }
-    let new_hits = ctx.hit_test_last_pass(new_pos);
-    cache.scratch_sig.fill_from(&new_hits);
-    cache.scratch_sig != cache.last_sig
-}
-
-fn push_or_coalesce_pointer_moved(
-    events: &mut Vec<egui::Event>,
-    pos_in_points: egui::Pos2,
-    any_pointer_button_down: bool,
-) {
-    if !any_pointer_button_down && let Some(egui::Event::PointerMoved(last)) = events.last_mut() {
-        *last = pos_in_points;
-    } else {
-        events.push(egui::Event::PointerMoved(pos_in_points));
-    }
-}
-
-#[expect(clippy::too_many_arguments)]
-fn plan_cursor_move_decision(
-    ctx: &egui::Context,
-    viewport_id: ViewportId,
-    throttle: &mut PointerMoveThrottle,
-    hover_cache: &mut HoverTargetCache,
-    now: web_time::Instant,
-    pos_in_points: egui::Pos2,
-    pos_changed: bool,
-    pointer_active: bool,
-    stats: &AtomicPointerMoveStats,
-    mut min_interval: impl FnMut() -> web_time::Duration,
-) -> bool {
-    use core::sync::atomic::Ordering::Relaxed;
-    stats.total_moves.fetch_add(1, Relaxed);
-    if !pos_changed && !pointer_active {
-        stats.skipped_dup_pos.fetch_add(1, Relaxed);
-        return false;
-    }
-    if !pointer_active && throttle.has_armed_trailing(now) {
-        stats.skipped_coalesced.fetch_add(1, Relaxed);
-        return false;
-    }
-    let relevant = if pointer_active {
-        stats.pointer_active_now.fetch_add(1, Relaxed);
-        true
-    } else if pointer_stable_rect_vetoes(ctx, pos_in_points) {
-        stats.vetoed_by_stable_rect.fetch_add(1, Relaxed);
-        true
-    } else if hover_target_changed(ctx, hover_cache, pos_in_points) {
-        true
-    } else {
-        stats.skipped_same_target.fetch_add(1, Relaxed);
-        false
-    };
-    if !relevant {
-        return false;
-    }
-    match throttle.plan(now, pos_changed, min_interval(), pointer_active) {
-        MoveRepaint::Now => {
-            stats.repaint_now.fetch_add(1, Relaxed);
-            true
-        }
-        MoveRepaint::After(delay) => {
-            stats.trailing_armed.fetch_add(1, Relaxed);
-            ctx.request_repaint_after_for(delay, viewport_id);
-            false
-        }
-        MoveRepaint::Skip => {
-            stats.skipped_coalesced.fetch_add(1, Relaxed);
-            false
-        }
-    }
-}
-
-fn plan_wheel_repaint_decision(
-    ctx: &egui::Context,
-    viewport_id: ViewportId,
-    throttle: &mut WheelRepaintThrottle,
-    now: web_time::Instant,
-    wants_repaint: bool,
-    min_interval: web_time::Duration,
-    stats: &AtomicWheelRepaintStats,
-) -> bool {
-    use core::sync::atomic::Ordering::Relaxed;
-    stats.wheel_events.fetch_add(1, Relaxed);
-    match throttle.plan(now, min_interval, wants_repaint) {
-        WheelRepaint::Now => {
-            stats.immediate_repaints.fetch_add(1, Relaxed);
-            true
-        }
-        WheelRepaint::After(delay) => {
-            stats.coalesced_events.fetch_add(1, Relaxed);
-            stats.trailing_repaints.fetch_add(1, Relaxed);
-            ctx.request_repaint_after_for(delay, viewport_id);
-            false
-        }
-        WheelRepaint::Coalesced => {
-            stats.coalesced_events.fetch_add(1, Relaxed);
-            false
-        }
-        WheelRepaint::Skip => false,
-    }
-}
-
-fn mouse_scroll_delta_needs_repaint(delta: winit::event::MouseScrollDelta) -> bool {
-    match delta {
-        winit::event::MouseScrollDelta::LineDelta(x, y) => x != 0.0 || y != 0.0,
-        winit::event::MouseScrollDelta::PixelDelta(pos) => pos.x != 0.0 || pos.y != 0.0,
-    }
-}
-
-fn mouse_wheel_event_needs_repaint(
-    delta: winit::event::MouseScrollDelta,
-    phase: winit::event::TouchPhase,
-) -> bool {
-    // Start/End/Cancel carry lifecycle state even when the delta is zero and
-    // must reach egui so a stale touchpad scroll state cannot survive idle.
-    phase != winit::event::TouchPhase::Moved || mouse_scroll_delta_needs_repaint(delta)
-}
-
-// ----------------------------------------------------------------------------
-
 /// Handles the integration between egui and a winit Window.
 ///
 /// Instantiate one of these per viewport/window.
@@ -722,14 +107,7 @@ pub struct State {
 
     pointer_pos_in_points: Option<egui::Pos2>,
     any_pointer_button_down: bool,
-    /// CLEARCPU (#10): coalesces pointer-move repaints, see the struct.
-    pointer_move_throttle: PointerMoveThrottle,
-    /// CLEARCPU (#14): coalesces wheel repaints and line-wheel deltas.
-    wheel_repaint_throttle: WheelRepaintThrottle,
-    /// CLEARCPU (#10/#14): cached display refresh period for input repaints.
-    cached_min_interval: Option<(web_time::Duration, web_time::Instant)>,
-    /// CLEARCPU (#10): cached last-pass hit-test signature + scratch buffers.
-    hover_cache: HoverTargetCache,
+    input_pacing: input_pacing::InputPacing,
     current_cursor_icon: Option<egui::CursorIcon>,
 
     /// Cached `CustomCursor` for the last RGBA bitmap pushed through
@@ -813,10 +191,7 @@ impl State {
             modifiers: egui::Modifiers::default(),
             pointer_pos_in_points: None,
             any_pointer_button_down: false,
-            pointer_move_throttle: PointerMoveThrottle::default(),
-            wheel_repaint_throttle: WheelRepaintThrottle::default(),
-            cached_min_interval: None,
-            hover_cache: HoverTargetCache::default(),
+            input_pacing: Default::default(),
             current_cursor_icon: None,
             current_custom_cursor: None,
 
@@ -955,23 +330,11 @@ impl State {
     pub fn take_egui_input(&mut self, window: &Window) -> egui::RawInput {
         profiling::function_scope!();
 
-        // CLEARCPU (#14): a line-wheel burst is held as one accumulated
-        // event until this frame. Flush it before taking the input so the
-        // trailing frame carries the final delta.
-        self.flush_pending_wheel();
-        let delivered_wheel = self.wheel_repaint_throttle.take_frame_marker();
-        let frame_now = web_time::Instant::now();
-        let predicted_dt =
-            if let Some(interval) = interval_cache_valid(self.cached_min_interval, frame_now) {
-                interval
-            } else {
-                let interval = input_repaint_min_interval(window);
-                self.cached_min_interval = Some((interval, frame_now));
-                interval
-            };
-
         self.egui_input.time = Some(self.start_time.elapsed().as_secs_f64());
-        self.egui_input.predicted_dt = predicted_dt.as_secs_f32();
+        self.egui_input.predicted_dt = self
+            .input_pacing
+            .on_frame(window, &self.egui_input.events)
+            .as_secs_f32();
 
         // On Windows, a minimized window will have 0 width and height.
         // See: https://github.com/rust-windowing/winit/issues/208
@@ -993,10 +356,7 @@ impl State {
             .or_default()
             .native_pixels_per_point = Some(window.scale_factor() as f32);
 
-        let input = self.egui_input.take();
-        self.wheel_repaint_throttle
-            .note_frame(frame_now, delivered_wheel);
-        input
+        self.egui_input.take()
     }
 
     /// Call this when there is a new event.
@@ -1016,12 +376,6 @@ impl State {
 
         use winit::event::WindowEvent;
 
-        // CLEARCPU (#14): preserve event order when a buffered line-wheel
-        // delta is followed by a click or any other input event.
-        if !matches!(event, WindowEvent::MouseWheel { .. }) {
-            self.flush_pending_wheel();
-        }
-
         #[cfg(target_os = "ios")]
         match &event {
             WindowEvent::Resized(_)
@@ -1036,9 +390,7 @@ impl State {
             _ => {}
         }
 
-        if invalidates_interval_cache(event) {
-            self.cached_min_interval = None;
-        }
+        self.input_pacing.on_window_event(event);
 
         match event {
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -1062,67 +414,37 @@ impl State {
                     consumed: self.egui_ctx.egui_wants_pointer_input(),
                 }
             }
-            WindowEvent::MouseWheel {
-                delta: scroll_delta,
-                phase,
-                ..
-            } => {
-                // CLEARCPU (#14): mouse wheels and precise touchpads can
-                // report far faster than the display. Keep the first event
-                // immediate, then coalesce repaint requests to one frame per
-                // display refresh with one trailing frame for the final
-                // accumulated delta.
-                let pixels_per_point = pixels_per_point(&self.egui_ctx, window);
-                let (unit, delta) = mouse_wheel_unit_and_delta(*scroll_delta, pixels_per_point);
-                let source = self.mouse_wheel_source(unit);
-                self.wheel_repaint_throttle.push(
-                    &mut self.egui_input.events,
-                    unit,
-                    delta,
-                    to_egui_touch_phase(*phase),
-                    source,
-                    self.modifiers,
-                );
-                let wants_repaint = mouse_wheel_event_needs_repaint(*scroll_delta, *phase);
-                let now = web_time::Instant::now();
-                let repaint =
-                    self.plan_wheel_repaint(window, now, wants_repaint, &WHEEL_REPAINT_STATS);
-                if repaint {
-                    self.flush_pending_wheel();
-                }
+            WindowEvent::MouseWheel { delta, phase, .. } => {
+                self.on_mouse_wheel(window, *delta, *phase);
                 EventResponse {
-                    repaint,
+                    repaint: self.input_pacing.on_wheel(
+                        &self.egui_ctx,
+                        self.viewport_id,
+                        window,
+                        *delta,
+                        *phase,
+                    ),
                     consumed: self.egui_ctx.egui_wants_pointer_input(),
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                // CLEARCPU (#10): upstream repaints on every move. We
-                // skip moves that cannot change anything (unchanged position,
-                // already armed trailing repaint, or the same hover/interact
-                // targets as in the last painted frame within the optional
-                // stable rect), and coalesce the rest to one frame per display
-                // refresh with a guaranteed trailing repaint.
-                let pixels_per_point = pixels_per_point(&self.egui_ctx, window);
-                let pos_in_points = egui::pos2(
-                    position.x as f32 / pixels_per_point,
-                    position.y as f32 / pixels_per_point,
-                );
-                let pos_changed = self.pointer_pos_in_points != Some(pos_in_points);
-                let pointer_active =
-                    self.any_pointer_button_down || self.egui_ctx.egui_is_using_pointer();
-                let now = web_time::Instant::now();
-                let repaint = self.plan_cursor_move_repaint(
-                    window,
-                    now,
-                    pos_in_points,
-                    pos_changed,
-                    pointer_active,
-                    &POINTER_MOVE_STATS,
-                );
+                let old_pos = self.pointer_pos_in_points;
                 self.on_cursor_moved(window, *position);
+                let is_using_pointer = self.egui_ctx.egui_is_using_pointer();
                 EventResponse {
-                    repaint,
-                    consumed: self.egui_ctx.egui_is_using_pointer(),
+                    repaint: self.pointer_pos_in_points.is_none_or(|new_pos| {
+                        self.input_pacing.on_pointer_move(
+                            &self.egui_ctx,
+                            self.viewport_id,
+                            window,
+                            &input_pacing::PointerMove {
+                                old_pos,
+                                new_pos,
+                                is_active: self.any_pointer_button_down || is_using_pointer,
+                            },
+                        )
+                    }),
+                    consumed: is_using_pointer,
                 }
             }
             WindowEvent::CursorLeft { .. } => {
@@ -1699,101 +1021,6 @@ impl State {
         }
     }
 
-    fn plan_cursor_move_repaint(
-        &mut self,
-        window: &Window,
-        now: web_time::Instant,
-        pos_in_points: egui::Pos2,
-        pos_changed: bool,
-        pointer_active: bool,
-        stats: &AtomicPointerMoveStats,
-    ) -> bool {
-        let cached_min_interval = &mut self.cached_min_interval;
-        plan_cursor_move_decision(
-            &self.egui_ctx,
-            self.viewport_id,
-            &mut self.pointer_move_throttle,
-            &mut self.hover_cache,
-            now,
-            pos_in_points,
-            pos_changed,
-            pointer_active,
-            stats,
-            || {
-                if let Some(interval) = interval_cache_valid(*cached_min_interval, now) {
-                    return interval;
-                }
-                let interval = input_repaint_min_interval(window);
-                *cached_min_interval = Some((interval, now));
-                interval
-            },
-        )
-    }
-
-    fn plan_wheel_repaint(
-        &mut self,
-        window: &Window,
-        now: web_time::Instant,
-        wants_repaint: bool,
-        stats: &AtomicWheelRepaintStats,
-    ) -> bool {
-        let min_interval =
-            if let Some(interval) = interval_cache_valid(self.cached_min_interval, now) {
-                interval
-            } else {
-                let interval = input_repaint_min_interval(window);
-                self.cached_min_interval = Some((interval, now));
-                interval
-            };
-        plan_wheel_repaint_decision(
-            &self.egui_ctx,
-            self.viewport_id,
-            &mut self.wheel_repaint_throttle,
-            now,
-            wants_repaint,
-            min_interval,
-            stats,
-        )
-    }
-
-    /// What is driving the scroll?
-    ///
-    /// winit doesn't tell us, and collapses the macOS momentum phase into the regular
-    /// `TouchPhase`, so we detect that ourselves.
-    // TODO(emilk): use `WindowEvent::MouseWheel::source` once we are on a winit
-    // with https://github.com/rust-windowing/winit/pull/4732
-    #[cfg_attr(not(target_os = "macos"), expect(clippy::unused_self))]
-    fn mouse_wheel_source(&self, unit: egui::MouseWheelUnit) -> egui::MouseWheelSource {
-        cfg_select! {
-            target_os = "macos" => {
-                if self
-                    .scroll_momentum_monitor
-                    .as_ref()
-                    .is_some_and(|monitor| monitor.latest_scroll_event_is_momentum())
-                {
-                    egui::MouseWheelSource::Momentum
-                } else {
-                    // On macOS, only trackpads (and the Magic Mouse) report precise deltas:
-                    match unit {
-                        egui::MouseWheelUnit::Point => egui::MouseWheelSource::Trackpad,
-                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
-                            egui::MouseWheelSource::Wheel
-                        }
-                    }
-                }
-            }
-            _ => {
-                let _ = unit;
-                egui::MouseWheelSource::Unknown
-            }
-        }
-    }
-
-    fn flush_pending_wheel(&mut self) {
-        self.wheel_repaint_throttle
-            .flush(&mut self.egui_input.events);
-    }
-
     fn on_cursor_moved(
         &mut self,
         window: &Window,
@@ -1822,7 +1049,7 @@ impl State {
                 });
             }
         } else {
-            push_or_coalesce_pointer_moved(
+            input_pacing::push_pointer_moved(
                 &mut self.egui_input.events,
                 pos_in_points,
                 self.any_pointer_button_down,
@@ -1887,6 +1114,65 @@ impl State {
                     self.egui_input.events.push(egui::Event::PointerGone);
                 }
             }
+        }
+    }
+
+    fn on_mouse_wheel(
+        &mut self,
+        window: &Window,
+        delta: winit::event::MouseScrollDelta,
+        phase: winit::event::TouchPhase,
+    ) {
+        let pixels_per_point = pixels_per_point(&self.egui_ctx, window);
+
+        {
+            let (unit, delta) = match delta {
+                winit::event::MouseScrollDelta::LineDelta(x, y) => {
+                    (egui::MouseWheelUnit::Line, egui::vec2(x, y))
+                }
+                winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition {
+                    x,
+                    y,
+                }) => (
+                    egui::MouseWheelUnit::Point,
+                    egui::vec2(x as f32, y as f32) / pixels_per_point,
+                ),
+            };
+            let phase = to_egui_touch_phase(phase);
+            let modifiers = self.modifiers;
+
+            // winit doesn't tell us what is driving the scroll, and collapses the macOS
+            // momentum phase into the regular `TouchPhase`, so we detect that ourselves.
+            // TODO(emilk): use `WindowEvent::MouseWheel::source` once we are on a winit
+            // with https://github.com/rust-windowing/winit/pull/4732
+            let source = cfg_select! {
+                target_os = "macos" => {
+                    if self
+                        .scroll_momentum_monitor
+                        .as_ref()
+                        .is_some_and(|monitor| monitor.latest_scroll_event_is_momentum())
+                    {
+                        egui::MouseWheelSource::Momentum
+                    } else {
+                        // On macOS, only trackpads (and the Magic Mouse) report precise deltas:
+                        match unit {
+                            egui::MouseWheelUnit::Point => egui::MouseWheelSource::Trackpad,
+                            egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                                egui::MouseWheelSource::Wheel
+                            }
+                        }
+                    }
+                }
+                _ => egui::MouseWheelSource::Unknown,
+            };
+
+            self.egui_input.events.push(egui::Event::MouseWheel {
+                unit,
+                delta,
+                phase,
+                source,
+                modifiers,
+            });
         }
     }
 
@@ -2226,21 +1512,6 @@ impl State {
         } else {
             window.set_cursor_visible(false);
         }
-    }
-}
-
-fn mouse_wheel_unit_and_delta(
-    delta: winit::event::MouseScrollDelta,
-    pixels_per_point: f32,
-) -> (egui::MouseWheelUnit, Vec2) {
-    match delta {
-        winit::event::MouseScrollDelta::LineDelta(x, y) => {
-            (egui::MouseWheelUnit::Line, egui::vec2(x, y))
-        }
-        winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition { x, y }) => (
-            egui::MouseWheelUnit::Point,
-            egui::vec2(x as f32, y as f32) / pixels_per_point,
-        ),
     }
 }
 
@@ -3517,1035 +2788,9 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
     }
 }
 
-// CLEARCPU (#14): deterministic tests for wheel repaint cadence and
-// delta preservation.
 #[cfg(test)]
-mod wheel_repaint_tests {
+mod held_button_tests {
     use super::*;
-
-    const INTERVAL: web_time::Duration = web_time::Duration::from_millis(16);
-    const SOURCE: egui::MouseWheelSource = egui::MouseWheelSource::Unknown;
-
-    fn at(now: web_time::Instant, ms: u64) -> web_time::Instant {
-        now.checked_add(web_time::Duration::from_millis(ms))
-            .unwrap()
-    }
-
-    fn line(delta: Vec2) -> (egui::MouseWheelUnit, Vec2) {
-        (egui::MouseWheelUnit::Line, delta)
-    }
-
-    fn repaint(
-        ctx: &egui::Context,
-        throttle: &mut WheelRepaintThrottle,
-        stats: &AtomicWheelRepaintStats,
-        now: web_time::Instant,
-        wants_repaint: bool,
-    ) -> bool {
-        plan_wheel_repaint_decision(
-            ctx,
-            ViewportId::ROOT,
-            throttle,
-            now,
-            wants_repaint,
-            INTERVAL,
-            stats,
-        )
-    }
-
-    fn capture_repaint_delays(
-        ctx: &egui::Context,
-    ) -> std::sync::Arc<egui::mutex::Mutex<Vec<web_time::Duration>>> {
-        let delays = std::sync::Arc::new(egui::mutex::Mutex::new(Vec::new()));
-        let captured = std::sync::Arc::clone(&delays);
-        ctx.set_request_repaint_callback(move |info| {
-            captured.lock().push(info.delay);
-        });
-        delays
-    }
-
-    #[test]
-    fn trailing_repaint_callback_keeps_the_full_remaining_cadence() {
-        let ctx = egui::Context::default();
-        let delays = capture_repaint_delays(&ctx);
-        let mut throttle = WheelRepaintThrottle::default();
-        let stats = AtomicWheelRepaintStats::default();
-        let t0 = web_time::Instant::now();
-
-        assert!(repaint(&ctx, &mut throttle, &stats, t0, true));
-        throttle.note_frame(t0, true);
-        assert!(delays.lock().is_empty());
-
-        assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, 4), true));
-        assert_eq!(
-            delays.lock().as_slice(),
-            [web_time::Duration::from_millis(12)]
-        );
-
-        assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, 8), true));
-        assert_eq!(
-            delays.lock().as_slice(),
-            [web_time::Duration::from_millis(12)],
-            "a coalesced event must not arm another callback"
-        );
-    }
-
-    #[test]
-    fn wheel_burst_repaints_once_per_refresh_and_arms_one_trailing_repaint() {
-        let ctx = egui::Context::default();
-        let mut throttle = WheelRepaintThrottle::default();
-        let stats = AtomicWheelRepaintStats::default();
-        let t0 = web_time::Instant::now();
-
-        assert!(repaint(&ctx, &mut throttle, &stats, t0, true));
-        throttle.note_frame(t0, true);
-
-        assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, 4), true));
-        assert_eq!(throttle.trailing_at, Some(at(t0, 16)));
-        assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, 8), true));
-        assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, 12), true));
-
-        throttle.note_frame(at(t0, 16), true);
-        assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, 17), true));
-        assert_eq!(throttle.trailing_at, Some(at(t0, 32)));
-        assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, 20), true));
-
-        throttle.note_frame(at(t0, 32), true);
-        assert!(repaint(&ctx, &mut throttle, &stats, at(t0, 48), true));
-    }
-
-    #[test]
-    fn expired_trailing_repaint_token_cannot_wedge_later_wheel_events() {
-        let ctx = egui::Context::default();
-        let mut throttle = WheelRepaintThrottle::default();
-        let stats = AtomicWheelRepaintStats::default();
-        let t0 = web_time::Instant::now();
-
-        assert!(repaint(&ctx, &mut throttle, &stats, t0, true));
-        throttle.note_frame(t0, true);
-        assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, 4), true));
-        assert_eq!(throttle.trailing_at, Some(at(t0, 16)));
-
-        // The trailing callback was dropped, so no frame consumed the queued
-        // delta. A later wheel report must recover rather than staying
-        // Coalesced forever.
-        assert!(repaint(&ctx, &mut throttle, &stats, at(t0, 20), true));
-        assert_eq!(throttle.last_repaint, Some(at(t0, 20)));
-        assert!(throttle.trailing_at.is_none());
-    }
-
-    #[test]
-    fn zero_delta_report_after_a_lost_trailing_token_delivers_the_queued_notch() {
-        let ctx = egui::Context::default();
-        let delays = capture_repaint_delays(&ctx);
-        let mut throttle = WheelRepaintThrottle::default();
-        let stats = AtomicWheelRepaintStats::default();
-        let mut events = Vec::new();
-        let modifiers = egui::Modifiers::default();
-        let t0 = web_time::Instant::now();
-
-        let (unit, delta) = line(egui::vec2(0.0, 1.0));
-        throttle.push(
-            &mut events,
-            unit,
-            delta,
-            egui::TouchPhase::Move,
-            SOURCE,
-            modifiers,
-        );
-        assert!(repaint(&ctx, &mut throttle, &stats, t0, true));
-        throttle.flush(&mut events);
-        throttle.note_frame(t0, true);
-
-        let (unit, delta) = line(egui::vec2(0.0, 1.0));
-        throttle.push(
-            &mut events,
-            unit,
-            delta,
-            egui::TouchPhase::Move,
-            SOURCE,
-            modifiers,
-        );
-        assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, 4), true));
-        assert_eq!(throttle.trailing_at, Some(at(t0, 16)));
-        assert_eq!(events.len(), 1, "the second notch waits for its frame");
-
-        // The trailing callback produced no frame, so the notch is still
-        // queued. A report that needs no repaint of its own must resolve the
-        // lost token instead of leaving the notch to an unrelated frame.
-        let (unit, delta) = line(Vec2::ZERO);
-        throttle.push(
-            &mut events,
-            unit,
-            delta,
-            egui::TouchPhase::Move,
-            SOURCE,
-            modifiers,
-        );
-        assert!(repaint(&ctx, &mut throttle, &stats, at(t0, 20), false));
-        assert!(throttle.trailing_at.is_none());
-        assert_eq!(throttle.last_repaint, Some(at(t0, 20)));
-
-        // The immediate repaint takes the queued notch exactly once.
-        throttle.flush(&mut events);
-        assert_eq!(
-            events[1],
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Line,
-                delta: egui::vec2(0.0, 1.0),
-                phase: egui::TouchPhase::Move,
-                source: SOURCE,
-                modifiers,
-            }
-        );
-        throttle.flush(&mut events);
-        assert_eq!(events.len(), 2, "no double delivery");
-        assert_eq!(
-            delays.lock().as_slice(),
-            [web_time::Duration::from_millis(12)],
-            "resolving a lost token repaints immediately and arms nothing"
-        );
-    }
-
-    #[test]
-    fn zero_delta_report_with_nothing_queued_keeps_its_repaint_budget() {
-        let ctx = egui::Context::default();
-        let mut throttle = WheelRepaintThrottle::default();
-        let stats = AtomicWheelRepaintStats::default();
-        let mut events = Vec::new();
-        let modifiers = egui::Modifiers::default();
-        let t0 = web_time::Instant::now();
-
-        let (unit, delta) = line(egui::vec2(0.0, 1.0));
-        throttle.push(
-            &mut events,
-            unit,
-            delta,
-            egui::TouchPhase::Move,
-            SOURCE,
-            modifiers,
-        );
-        assert!(repaint(&ctx, &mut throttle, &stats, t0, true));
-        throttle.flush(&mut events);
-        throttle.note_frame(t0, true);
-
-        // Arm a trailing repaint, then take the delta: the buffer is empty while
-        // the token is still pending.
-        let (unit, delta) = line(egui::vec2(0.0, 1.0));
-        throttle.push(
-            &mut events,
-            unit,
-            delta,
-            egui::TouchPhase::Move,
-            SOURCE,
-            modifiers,
-        );
-        assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, 4), true));
-        throttle.flush(&mut events);
-        assert_eq!(throttle.trailing_at, Some(at(t0, 16)));
-
-        // A zero-delta report after the deadline, exactly as production delivers
-        // it: `push` first — which opens a pending entry of its own with a zero
-        // delta — then the decision. Nothing is queued to rescue, so stay `Skip`
-        // rather than spending the interval and pushing the next real notch out.
-        let (unit, delta) = line(Vec2::ZERO);
-        throttle.push(
-            &mut events,
-            unit,
-            delta,
-            egui::TouchPhase::Move,
-            SOURCE,
-            modifiers,
-        );
-        assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, 20), false));
-        assert_eq!(throttle.last_repaint, Some(t0));
-        assert_eq!(throttle.trailing_at, Some(at(t0, 16)));
-    }
-
-    #[test]
-    fn trailing_frame_carries_final_accumulated_line_delta() {
-        let ctx = egui::Context::default();
-        let mut throttle = WheelRepaintThrottle::default();
-        let stats = AtomicWheelRepaintStats::default();
-        let mut events = Vec::new();
-        let modifiers = egui::Modifiers::default();
-        let t0 = web_time::Instant::now();
-        let (unit, delta) = line(egui::vec2(1.0, 2.0));
-
-        throttle.push(
-            &mut events,
-            unit,
-            delta,
-            egui::TouchPhase::Move,
-            SOURCE,
-            modifiers,
-        );
-        assert!(repaint(&ctx, &mut throttle, &stats, t0, true));
-        throttle.flush(&mut events);
-        throttle.note_frame(t0, true);
-
-        for (ms, delta) in [(4, egui::vec2(3.0, 4.0)), (8, egui::vec2(5.0, 6.0))] {
-            let (unit, delta) = line(delta);
-            throttle.push(
-                &mut events,
-                unit,
-                delta,
-                egui::TouchPhase::Move,
-                SOURCE,
-                modifiers,
-            );
-            assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, ms), true));
-        }
-        let (unit, delta) = line(Vec2::ZERO);
-        throttle.push(
-            &mut events,
-            unit,
-            delta,
-            egui::TouchPhase::Move,
-            SOURCE,
-            modifiers,
-        );
-        assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, 12), false));
-
-        assert_eq!(events.len(), 1, "only the immediate delta was flushed");
-        throttle.flush(&mut events);
-        assert_eq!(events.len(), 2);
-        assert_eq!(
-            events[1],
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Line,
-                delta: egui::vec2(8.0, 10.0),
-                phase: egui::TouchPhase::Move,
-                source: SOURCE,
-                modifiers,
-            }
-        );
-    }
-
-    #[test]
-    fn mixed_units_modifiers_and_axes_preserve_order() {
-        let line =
-            mouse_wheel_unit_and_delta(winit::event::MouseScrollDelta::LineDelta(2.0, -3.0), 2.0);
-        assert_eq!(line, (egui::MouseWheelUnit::Line, egui::vec2(2.0, -3.0)));
-        let pixel = mouse_wheel_unit_and_delta(
-            winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(
-                20.0, -40.0,
-            )),
-            2.0,
-        );
-        assert_eq!(
-            pixel,
-            (egui::MouseWheelUnit::Point, egui::vec2(10.0, -20.0))
-        );
-
-        let mut buffer = WheelEventBuffer::default();
-        let mut events = Vec::new();
-        let shift = egui::Modifiers {
-            shift: true,
-            ..Default::default()
-        };
-        let ctrl = egui::Modifiers {
-            ctrl: true,
-            ..Default::default()
-        };
-
-        buffer.push(
-            &mut events,
-            egui::MouseWheelUnit::Line,
-            egui::vec2(2.0, -3.0),
-            egui::TouchPhase::Move,
-            SOURCE,
-            shift,
-        );
-        buffer.push(
-            &mut events,
-            egui::MouseWheelUnit::Line,
-            egui::vec2(1.0, 1.0),
-            egui::TouchPhase::Move,
-            SOURCE,
-            shift,
-        );
-        buffer.push(
-            &mut events,
-            egui::MouseWheelUnit::Point,
-            egui::vec2(10.0, -20.0),
-            egui::TouchPhase::Start,
-            SOURCE,
-            ctrl,
-        );
-        buffer.push(
-            &mut events,
-            egui::MouseWheelUnit::Line,
-            egui::vec2(-1.5, 0.5),
-            egui::TouchPhase::Move,
-            SOURCE,
-            ctrl,
-        );
-        buffer.flush(&mut events);
-
-        assert_eq!(
-            events,
-            vec![
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Line,
-                    delta: egui::vec2(3.0, -2.0),
-                    phase: egui::TouchPhase::Move,
-                    source: SOURCE,
-                    modifiers: shift,
-                },
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(10.0, -20.0),
-                    phase: egui::TouchPhase::Start,
-                    source: SOURCE,
-                    modifiers: ctrl,
-                },
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Line,
-                    delta: egui::vec2(-1.5, 0.5),
-                    phase: egui::TouchPhase::Move,
-                    source: SOURCE,
-                    modifiers: ctrl,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn point_scroll_events_keep_touchpad_phases_and_are_not_summed() {
-        let mut buffer = WheelEventBuffer::default();
-        let mut events = Vec::new();
-        let modifiers = egui::Modifiers::default();
-
-        for (delta, phase) in [
-            (egui::vec2(1.0, 2.0), egui::TouchPhase::Start),
-            (egui::vec2(3.0, 4.0), egui::TouchPhase::Move),
-            (Vec2::ZERO, egui::TouchPhase::End),
-        ] {
-            buffer.push(
-                &mut events,
-                egui::MouseWheelUnit::Point,
-                delta,
-                phase,
-                SOURCE,
-                modifiers,
-            );
-        }
-        buffer.flush(&mut events);
-
-        assert_eq!(events.len(), 3);
-        assert_eq!(
-            events[0],
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: egui::vec2(1.0, 2.0),
-                phase: egui::TouchPhase::Start,
-                source: SOURCE,
-                modifiers,
-            }
-        );
-        assert_eq!(
-            events[1],
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: egui::vec2(3.0, 4.0),
-                phase: egui::TouchPhase::Move,
-                source: SOURCE,
-                modifiers,
-            }
-        );
-        assert_eq!(
-            events[2],
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: Vec2::ZERO,
-                phase: egui::TouchPhase::End,
-                source: SOURCE,
-                modifiers,
-            }
-        );
-    }
-
-    #[test]
-    fn zero_delta_lifecycle_phases_update_scroll_state_when_drained() {
-        let ctx = egui::Context::default();
-        let mut buffer = WheelEventBuffer::default();
-        let modifiers = egui::Modifiers::default();
-
-        let pass = |events: Vec<egui::Event>| {
-            ctx.run_ui(
-                egui::RawInput {
-                    events,
-                    ..Default::default()
-                },
-                |_ui| {},
-            )
-            .drop_without_applying_deltas();
-        };
-
-        let mut queued = Vec::new();
-        buffer.push(
-            &mut queued,
-            egui::MouseWheelUnit::Point,
-            Vec2::ZERO,
-            egui::TouchPhase::Start,
-            SOURCE,
-            modifiers,
-        );
-        buffer.flush(&mut queued);
-        pass(queued);
-        assert!(ctx.input(|input| input.is_scrolling()));
-
-        let mut queued = Vec::new();
-        buffer.push(
-            &mut queued,
-            egui::MouseWheelUnit::Point,
-            Vec2::ZERO,
-            egui::TouchPhase::End,
-            SOURCE,
-            modifiers,
-        );
-        buffer.flush(&mut queued);
-        pass(queued);
-        assert!(!ctx.input(|input| input.is_scrolling()));
-
-        let mut queued = Vec::new();
-        buffer.push(
-            &mut queued,
-            egui::MouseWheelUnit::Point,
-            Vec2::ZERO,
-            egui::TouchPhase::Start,
-            SOURCE,
-            modifiers,
-        );
-        buffer.push(
-            &mut queued,
-            egui::MouseWheelUnit::Point,
-            Vec2::ZERO,
-            egui::TouchPhase::Cancel,
-            SOURCE,
-            modifiers,
-        );
-        buffer.flush(&mut queued);
-        pass(queued);
-        assert!(!ctx.input(|input| input.is_scrolling()));
-    }
-
-    #[test]
-    fn modifier_change_is_a_line_wheel_coalescing_boundary() {
-        let mut buffer = WheelEventBuffer::default();
-        let mut events = Vec::new();
-        let ctrl = egui::Modifiers {
-            ctrl: true,
-            ..Default::default()
-        };
-
-        buffer.push(
-            &mut events,
-            egui::MouseWheelUnit::Line,
-            egui::vec2(1.0, 2.0),
-            egui::TouchPhase::Move,
-            SOURCE,
-            egui::Modifiers::default(),
-        );
-        buffer.push(
-            &mut events,
-            egui::MouseWheelUnit::Line,
-            egui::vec2(3.0, 4.0),
-            egui::TouchPhase::Move,
-            SOURCE,
-            ctrl,
-        );
-        buffer.flush(&mut events);
-
-        assert_eq!(events.len(), 2);
-        assert!(matches!(
-            &events[0],
-            egui::Event::MouseWheel { delta, modifiers, .. }
-                if *delta == egui::vec2(1.0, 2.0) && *modifiers == egui::Modifiers::default()
-        ));
-        assert!(matches!(
-            &events[1],
-            egui::Event::MouseWheel { delta, modifiers, .. }
-                if *delta == egui::vec2(3.0, 4.0) && *modifiers == ctrl
-        ));
-    }
-
-    #[test]
-    fn click_boundary_flushes_accumulated_wheel_before_click() {
-        let mut buffer = WheelEventBuffer::default();
-        let mut events = Vec::new();
-        let modifiers = egui::Modifiers::default();
-
-        buffer.push(
-            &mut events,
-            egui::MouseWheelUnit::Line,
-            egui::vec2(1.0, 2.0),
-            egui::TouchPhase::Move,
-            SOURCE,
-            modifiers,
-        );
-        buffer.push(
-            &mut events,
-            egui::MouseWheelUnit::Line,
-            egui::vec2(2.0, 3.0),
-            egui::TouchPhase::Move,
-            SOURCE,
-            modifiers,
-        );
-        buffer.flush(&mut events);
-        events.push(egui::Event::PointerButton {
-            pos: egui::pos2(10.0, 20.0),
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers,
-        });
-
-        assert_eq!(
-            events[0],
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Line,
-                delta: egui::vec2(3.0, 5.0),
-                phase: egui::TouchPhase::Move,
-                source: SOURCE,
-                modifiers,
-            }
-        );
-        assert!(matches!(&events[1], egui::Event::PointerButton { .. }));
-    }
-
-    #[test]
-    fn zero_delta_does_not_request_or_arm_a_repaint() {
-        assert!(!mouse_scroll_delta_needs_repaint(
-            winit::event::MouseScrollDelta::LineDelta(0.0, 0.0)
-        ));
-        assert!(!mouse_scroll_delta_needs_repaint(
-            winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, 0.0))
-        ));
-        assert!(mouse_scroll_delta_needs_repaint(
-            winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(1.0, 0.0))
-        ));
-        assert!(!mouse_wheel_event_needs_repaint(
-            winit::event::MouseScrollDelta::LineDelta(0.0, 0.0),
-            winit::event::TouchPhase::Moved,
-        ));
-        for phase in [
-            winit::event::TouchPhase::Started,
-            winit::event::TouchPhase::Ended,
-            winit::event::TouchPhase::Cancelled,
-        ] {
-            assert!(
-                mouse_wheel_event_needs_repaint(
-                    winit::event::MouseScrollDelta::LineDelta(0.0, 0.0),
-                    phase,
-                ),
-                "{phase:?} must be delivered even with a zero delta"
-            );
-        }
-
-        let ctx = egui::Context::default();
-        let mut throttle = WheelRepaintThrottle::default();
-        let stats = AtomicWheelRepaintStats::default();
-        assert!(!repaint(
-            &ctx,
-            &mut throttle,
-            &stats,
-            web_time::Instant::now(),
-            false
-        ));
-        assert!(throttle.trailing_at.is_none());
-
-        let taken = stats.take();
-        assert_eq!(taken.wheel_events, 1);
-        assert_eq!(taken.coalesced_events, 0);
-        assert_eq!(taken.immediate_repaints, 0);
-        assert_eq!(taken.trailing_repaints, 0);
-    }
-
-    #[test]
-    fn wheel_repaint_stats_count_immediate_coalesced_and_trailing() {
-        let ctx = egui::Context::default();
-        let mut throttle = WheelRepaintThrottle::default();
-        let stats = AtomicWheelRepaintStats::default();
-        let t0 = web_time::Instant::now();
-
-        assert!(repaint(&ctx, &mut throttle, &stats, t0, true));
-        throttle.note_frame(t0, true);
-        assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, 4), true));
-        assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, 8), true));
-        assert!(!repaint(&ctx, &mut throttle, &stats, at(t0, 12), false));
-
-        assert_eq!(
-            stats.take(),
-            WheelRepaintStats {
-                wheel_events: 4,
-                coalesced_events: 2,
-                immediate_repaints: 1,
-                trailing_repaints: 1,
-            }
-        );
-        assert_eq!(stats.take(), WheelRepaintStats::default());
-    }
-}
-
-// CLEARCPU (#10): tests for the pointer-move repaint throttle.
-#[cfg(test)]
-mod pointer_move_throttle_tests {
-    use super::*;
-
-    const INTERVAL: web_time::Duration = web_time::Duration::from_millis(16);
-
-    fn at(now: web_time::Instant, ms: u64) -> web_time::Instant {
-        now.checked_add(web_time::Duration::from_millis(ms))
-            .unwrap()
-    }
-
-    #[test]
-    fn first_move_repaints_now() {
-        let mut t = PointerMoveThrottle::default();
-        let now = web_time::Instant::now();
-        assert_eq!(
-            t.plan(now, true, INTERVAL, false),
-            MoveRepaint::Now,
-            "the first move must repaint immediately"
-        );
-    }
-
-    #[test]
-    fn unchanged_position_is_skipped() {
-        let mut t = PointerMoveThrottle::default();
-        let now = web_time::Instant::now();
-        assert_eq!(t.plan(now, true, INTERVAL, false), MoveRepaint::Now);
-        // Sub-point jitter: same position in points, even right after a repaint.
-        assert_eq!(t.plan(now, false, INTERVAL, false), MoveRepaint::Skip);
-        assert_eq!(
-            t.plan(at(now, 1), false, INTERVAL, false),
-            MoveRepaint::Skip
-        );
-    }
-
-    #[test]
-    fn moves_within_interval_arm_one_trailing_repaint() {
-        let mut t = PointerMoveThrottle::default();
-        let now = web_time::Instant::now();
-        assert_eq!(t.plan(now, true, INTERVAL, false), MoveRepaint::Now);
-        // 4 ms later: no immediate repaint, but a trailing one 12 ms out.
-        assert_eq!(
-            t.plan(at(now, 4), true, INTERVAL, false),
-            MoveRepaint::After(web_time::Duration::from_millis(12))
-        );
-        // Further moves within the window do not arm another one.
-        assert_eq!(t.plan(at(now, 8), true, INTERVAL, false), MoveRepaint::Skip);
-        assert_eq!(
-            t.plan(at(now, 12), true, INTERVAL, false),
-            MoveRepaint::Skip
-        );
-        // At the armed time the cadence continues: the next move repaints now.
-        assert_eq!(t.plan(at(now, 16), true, INTERVAL, false), MoveRepaint::Now);
-        assert_eq!(
-            t.plan(at(now, 20), true, INTERVAL, false),
-            MoveRepaint::After(web_time::Duration::from_millis(12))
-        );
-    }
-
-    #[test]
-    fn move_after_interval_repaints_now() {
-        let mut t = PointerMoveThrottle::default();
-        let now = web_time::Instant::now();
-        assert_eq!(t.plan(now, true, INTERVAL, false), MoveRepaint::Now);
-        assert_eq!(
-            t.plan(at(now, 100), true, INTERVAL, false),
-            MoveRepaint::Now
-        );
-    }
-
-    #[test]
-    fn active_pointer_always_repaints_now_and_resets_cadence() {
-        let mut t = PointerMoveThrottle::default();
-        let now = web_time::Instant::now();
-        assert_eq!(t.plan(now, true, INTERVAL, false), MoveRepaint::Now);
-        // A drag 4 ms later must not be throttled.
-        assert_eq!(
-            t.plan(at(now, 4), true, INTERVAL, true),
-            MoveRepaint::Now,
-            "drags and pressed buttons must repaint immediately"
-        );
-        // The cadence restarts from the drag, not from the first move.
-        assert_eq!(
-            t.plan(at(now, 8), true, INTERVAL, false),
-            MoveRepaint::After(web_time::Duration::from_millis(12))
-        );
-        // Unchanged position while active still repaints (button state may matter).
-        assert_eq!(t.plan(at(now, 9), false, INTERVAL, true), MoveRepaint::Now);
-    }
-
-    #[test]
-    fn unchanged_position_never_arms_a_trailing_repaint() {
-        let mut t = PointerMoveThrottle::default();
-        let now = web_time::Instant::now();
-        // Even with no repaint ever requested, a stationary cursor is skipped.
-        assert_eq!(t.plan(now, false, INTERVAL, false), MoveRepaint::Skip);
-        assert_eq!(
-            t.plan(at(now, 1), false, INTERVAL, false),
-            MoveRepaint::Skip
-        );
-        // The first real move still repaints immediately.
-        assert_eq!(t.plan(at(now, 2), true, INTERVAL, false), MoveRepaint::Now);
-    }
-
-    /// Run one pass with the pointer at `pointer_pos` and a clickable widget
-    /// at `widget_rect`, leaving the context in its post-pass state.
-    fn pass_with_widget(ctx: &egui::Context, pointer_pos: egui::Pos2, widget_rect: egui::Rect) {
-        ctx.begin_pass(egui::RawInput {
-            events: vec![egui::Event::PointerMoved(pointer_pos)],
-            ..Default::default()
-        });
-        let ui = egui::Ui::new(
-            ctx.clone(),
-            egui::Id::unique("root"),
-            egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1000.0, 1000.0),
-            )),
-        );
-        ui.interact(
-            widget_rect,
-            egui::Id::unique("widget"),
-            egui::Sense::click(),
-        );
-        let mut output = ctx.end_pass();
-        output.textures_delta.clear();
-    }
-
-    #[test]
-    fn hover_target_change_detection() {
-        let ctx = egui::Context::default();
-        let widget = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 20.0));
-        let inside_a = egui::pos2(10.0, 10.0);
-        let inside_b = egui::pos2(90.0, 10.0);
-        let blank = egui::pos2(500.0, 500.0);
-        // Within `interact_radius` (~5 pt) of `widget`, outside its rect.
-        let near_edge = egui::pos2(102.0, 10.0);
-        let mut cache = HoverTargetCache::default();
-
-        // Last painted frame had the pointer inside the widget.
-        pass_with_widget(&ctx, inside_a, widget);
-        // Moving within the same widget: no hover change.
-        assert!(!hover_target_changed(&ctx, &mut cache, inside_b));
-        // Moving off the widget onto blank space: hover changes.
-        assert!(hover_target_changed(&ctx, &mut cache, blank));
-
-        // Last painted frame had the pointer on blank space.
-        pass_with_widget(&ctx, blank, widget);
-        // Moving onto the widget: hover changes.
-        assert!(hover_target_changed(&ctx, &mut cache, inside_b));
-        // Staying on blank space: no change.
-        assert!(!hover_target_changed(
-            &ctx,
-            &mut cache,
-            egui::pos2(600.0, 600.0)
-        ));
-        // Approaching the widget within `interact_radius` (outside its rect):
-        // `contains_pointer` is empty, but `hits.click` changes, so hover
-        // must repaint rather than leaving the button highlight stale.
-        assert!(hover_target_changed(&ctx, &mut cache, near_edge));
-    }
-
-    #[test]
-    fn hover_target_changed_without_any_pass_is_true() {
-        let ctx = egui::Context::default();
-        let mut cache = HoverTargetCache::default();
-        // No frame has run yet, so there is no last pointer position: a move
-        // must be treated as relevant (repaint), never skipped.
-        assert!(hover_target_changed(&ctx, &mut cache, egui::pos2(1.0, 1.0)));
-    }
-
-    #[test]
-    fn pointer_stable_rect_roundtrip_and_intersection() {
-        let ctx = egui::Context::default();
-        let pos_in = egui::pos2(15.0, 15.0);
-        let pos_sibling = egui::pos2(45.0, 15.0);
-        assert!(!pointer_stable_rect_vetoes(&ctx, pos_in));
-
-        let row = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 24.0));
-        let cell = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(30.0, 24.0));
-        set_pointer_stable_rect(&ctx, row);
-        assert!(!pointer_stable_rect_vetoes(&ctx, pos_in));
-        assert!(!pointer_stable_rect_vetoes(&ctx, pos_sibling));
-
-        // Narrowing to `cell` intersects with `row`.
-        set_pointer_stable_rect(&ctx, cell);
-        assert!(!pointer_stable_rect_vetoes(&ctx, pos_in));
-        assert!(pointer_stable_rect_vetoes(&ctx, pos_sibling));
-
-        // Passing `Rect::NOTHING` vetoes all positions.
-        set_pointer_stable_rect(&ctx, egui::Rect::NOTHING);
-        assert!(pointer_stable_rect_vetoes(&ctx, pos_in));
-
-        clear_pointer_stable_rect(&ctx);
-        assert!(!pointer_stable_rect_vetoes(&ctx, pos_in));
-    }
-
-    #[test]
-    fn interval_cache_validity_and_invalidation() {
-        let t0 = web_time::Instant::now();
-        let d = web_time::Duration::from_millis(8);
-        assert_eq!(interval_cache_valid(None, t0), None);
-        assert_eq!(interval_cache_valid(Some((d, t0)), t0), Some(d));
-        assert_eq!(interval_cache_valid(Some((d, t0)), at(t0, 1999)), Some(d));
-        assert_eq!(interval_cache_valid(Some((d, t0)), at(t0, 2000)), None);
-
-        use winit::dpi::{PhysicalPosition, PhysicalSize};
-        use winit::event::WindowEvent;
-        assert!(invalidates_interval_cache(&WindowEvent::Moved(
-            PhysicalPosition::new(10, 20)
-        )));
-        assert!(invalidates_interval_cache(&WindowEvent::Resized(
-            PhysicalSize::new(800, 600)
-        )));
-        assert!(invalidates_interval_cache(&WindowEvent::Focused(true)));
-        assert!(!invalidates_interval_cache(&WindowEvent::Focused(false)));
-        assert!(!invalidates_interval_cache(&WindowEvent::CursorEntered {
-            device_id: winit::event::DeviceId::dummy(),
-        }));
-    }
-
-    #[test]
-    fn pointer_moved_coalescing_keeps_latest_and_preserves_button_order() {
-        let mut events = Vec::new();
-        let p1 = egui::pos2(10.0, 10.0);
-        let p2 = egui::pos2(20.0, 20.0);
-        let p3 = egui::pos2(30.0, 30.0);
-
-        push_or_coalesce_pointer_moved(&mut events, p1, false);
-        push_or_coalesce_pointer_moved(&mut events, p2, false);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0], egui::Event::PointerMoved(p2));
-
-        // Button press separates moves; while button is down, do not coalesce.
-        events.push(egui::Event::PointerButton {
-            pos: p2,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::default(),
-        });
-        push_or_coalesce_pointer_moved(&mut events, p3, true);
-        assert_eq!(events.len(), 3);
-        assert_eq!(events[2], egui::Event::PointerMoved(p3));
-    }
-
-    #[test]
-    fn pointer_move_stats_record_decisions() {
-        let ctx = egui::Context::default();
-        let widget = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 20.0));
-        let inside_a = egui::pos2(10.0, 10.0);
-        let inside_b = egui::pos2(20.0, 10.0);
-        let blank = egui::pos2(500.0, 500.0);
-        pass_with_widget(&ctx, inside_a, widget);
-
-        let mut throttle = PointerMoveThrottle::default();
-        let mut cache = HoverTargetCache::default();
-        let stats = AtomicPointerMoveStats::default();
-        let t0 = web_time::Instant::now();
-        let mut interval_queries = 0u32;
-        let mut get_interval = || {
-            interval_queries += 1;
-            INTERVAL
-        };
-
-        // 1. Duplicate position -> skipped_dup_pos (no interval query).
-        assert!(!plan_cursor_move_decision(
-            &ctx,
-            ViewportId::ROOT,
-            &mut throttle,
-            &mut cache,
-            t0,
-            inside_a,
-            false,
-            false,
-            &stats,
-            &mut get_interval,
-        ));
-        // 2. Same widget inside stable rect -> skipped_same_target.
-        set_pointer_stable_rect(&ctx, widget);
-        assert!(!plan_cursor_move_decision(
-            &ctx,
-            ViewportId::ROOT,
-            &mut throttle,
-            &mut cache,
-            at(t0, 1),
-            inside_b,
-            true,
-            false,
-            &stats,
-            &mut get_interval,
-        ));
-        // 3. Outside stable rect -> vetoed_by_stable_rect -> repaint_now.
-        assert!(plan_cursor_move_decision(
-            &ctx,
-            ViewportId::ROOT,
-            &mut throttle,
-            &mut cache,
-            at(t0, 2),
-            blank,
-            true,
-            false,
-            &stats,
-            &mut get_interval,
-        ));
-        // 4. Clear stable rect; hover_target_changed still triggers within interval -> trailing_armed.
-        clear_pointer_stable_rect(&ctx);
-        assert!(!plan_cursor_move_decision(
-            &ctx,
-            ViewportId::ROOT,
-            &mut throttle,
-            &mut cache,
-            at(t0, 5),
-            egui::pos2(505.0, 500.0),
-            true,
-            false,
-            &stats,
-            &mut get_interval,
-        ));
-        // 5. While trailing is armed -> skipped_coalesced (no interval query).
-        assert!(!plan_cursor_move_decision(
-            &ctx,
-            ViewportId::ROOT,
-            &mut throttle,
-            &mut cache,
-            at(t0, 8),
-            egui::pos2(510.0, 500.0),
-            true,
-            false,
-            &stats,
-            &mut get_interval,
-        ));
-        // 6. Active pointer -> pointer_active_now -> repaint_now.
-        assert!(plan_cursor_move_decision(
-            &ctx,
-            ViewportId::ROOT,
-            &mut throttle,
-            &mut cache,
-            at(t0, 9),
-            egui::pos2(512.0, 500.0),
-            true,
-            true,
-            &stats,
-            &mut get_interval,
-        ));
-
-        let taken = stats.take();
-        assert_eq!(taken.total_moves, 6);
-        assert_eq!(taken.skipped_dup_pos, 1);
-        assert_eq!(taken.skipped_same_target, 1);
-        assert_eq!(taken.vetoed_by_stable_rect, 1);
-        assert_eq!(taken.repaint_now, 2);
-        assert_eq!(taken.trailing_armed, 1);
-        assert_eq!(taken.skipped_coalesced, 1);
-        assert_eq!(taken.pointer_active_now, 1);
-        assert_eq!(interval_queries, 3);
-        assert_eq!(stats.take(), PointerMoveStats::default());
-    }
 
     #[test]
     fn mouse_release_outside_window_after_cursor_left_releases_held_button() {
@@ -4583,33 +2828,5 @@ mod pointer_move_throttle_tests {
         // Win32 capture during a press) would be wrong.
         assert!(!ctx.input(|i| i.pointer.primary_clicked()));
         assert!(!ctx.input(|i| i.pointer.any_click()));
-    }
-}
-
-#[cfg(test)]
-mod repaint_interval_tests {
-    use super::{MIN_PLAUSIBLE_REFRESH_MILLIHERTZ, refresh_interval};
-    use web_time::Duration;
-
-    #[test]
-    fn implausible_monitor_rates_fall_back_to_the_nominal_cadence() {
-        // Win32's `dmDisplayFrequency == 1` sentinel ("use the hardware default", seen on RDP
-        // and virtual displays) reaches us as 1 000 mHz. Accepting it would throttle wheel and
-        // pointer repaints to one per second and set a one-second `predicted_dt`, which
-        // collapses every widget repaint delay to zero.
-        assert_eq!(refresh_interval(Some(1_000)), None);
-        assert_eq!(refresh_interval(Some(0)), None);
-        assert_eq!(refresh_interval(None), None);
-        let below_floor = refresh_interval(Some(MIN_PLAUSIBLE_REFRESH_MILLIHERTZ - 1));
-        assert_eq!(below_floor, None);
-
-        // Real cadences pass through unchanged, and the floor itself is the slowest accepted.
-        let sixty = refresh_interval(Some(60_000));
-        assert_eq!(sixty, Some(Duration::from_secs_f64(1.0 / 60.0)));
-        let floor = refresh_interval(Some(MIN_PLAUSIBLE_REFRESH_MILLIHERTZ));
-        assert_eq!(floor, Some(Duration::from_secs_f64(1.0 / 20.0)));
-        // The high-refresh end is inside what `Duration::from_secs_f64` represents.
-        let fast = refresh_interval(Some(1_000_000));
-        assert_eq!(fast, Some(Duration::from_millis(1)));
     }
 }

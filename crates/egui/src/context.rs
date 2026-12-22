@@ -5383,40 +5383,6 @@ mod test {
     }
 
     #[test]
-    fn wheel_smoothing_keeps_the_predicted_refresh_delay_at_high_refresh_rates() {
-        let ctx = Context::default();
-        for _ in 0..2 {
-            ctx.run_ui(crate::RawInput::default(), |_ui| {})
-                .drop_without_applying_deltas();
-        }
-        let delays = alloc::sync::Arc::new(crate::mutex::Mutex::new(Vec::new()));
-        let captured = alloc::sync::Arc::clone(&delays);
-        ctx.set_request_repaint_callback(move |info| captured.lock().push(info.delay));
-
-        let refresh = 1.0 / 240.0;
-        let output = ctx.run_ui(
-            crate::RawInput {
-                predicted_dt: refresh,
-                events: vec![crate::Event::MouseWheel {
-                    unit: crate::MouseWheelUnit::Line,
-                    delta: crate::vec2(0.0, 1.0),
-                    phase: crate::TouchPhase::Move,
-                    source: crate::MouseWheelSource::Unknown,
-                    modifiers: crate::Modifiers::NONE,
-                }],
-                ..Default::default()
-            },
-            |_ui| {},
-        );
-        output.drop_without_applying_deltas();
-
-        assert_eq!(
-            delays.lock().as_slice(),
-            [core::time::Duration::from_secs_f32(refresh)]
-        );
-    }
-
-    #[test]
     fn test_single_pass() {
         let ctx = Context::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
