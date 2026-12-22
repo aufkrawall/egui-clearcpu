@@ -128,9 +128,28 @@ impl ContextImpl {
 
     fn request_repaint_after(
         &mut self,
+        delay: Duration,
+        viewport_id: ViewportId,
+        cause: RepaintCause,
+    ) {
+        self.request_repaint_after_impl(delay, viewport_id, cause, true);
+    }
+
+    fn request_repaint_after_at_least(
+        &mut self,
+        delay: Duration,
+        viewport_id: ViewportId,
+        cause: RepaintCause,
+    ) {
+        self.request_repaint_after_impl(delay, viewport_id, cause, false);
+    }
+
+    fn request_repaint_after_impl(
+        &mut self,
         mut delay: Duration,
         viewport_id: ViewportId,
         cause: RepaintCause,
+        adjust_for_predicted_frame_time: bool,
     ) {
         let viewport = self.viewports.entry(viewport_id).or_default();
 
@@ -145,7 +164,10 @@ impl ContextImpl {
             // Hovering a tooltip is a good example of a case where we want to repaint after a delay.
         }
 
-        if let Ok(predicted_frame_time) = Duration::try_from_secs_f32(viewport.input.predicted_dt) {
+        if adjust_for_predicted_frame_time
+            && let Ok(predicted_frame_time) =
+                Duration::try_from_secs_f32(viewport.input.predicted_dt)
+        {
             // Make it less likely we over-shoot the target:
             delay = delay.saturating_sub(predicted_frame_time);
         }
@@ -1372,12 +1394,44 @@ impl Context {
         .map(|widget_rect| self.get_response(widget_rect))
     }
 
-    /// Rectangles that could receive pointer input in the last completed pass.
+    /// Hit-test the widgets of the previous pass at `pos`.
     ///
-    /// This exposes the same widget rectangles egui uses for hit-testing, after
-    /// filtering out disabled widgets, non-interactive widgets, and layers that
-    /// are currently blocked from interaction. The returned rectangles are in
-    /// global viewport coordinates, with layer transforms applied.
+    /// CLEARCPU (#11): answers "would the hovered widgets change if the
+    /// pointer were at `pos`?" between frames, without running a pass, by
+    /// hit-testing exactly as `begin_pass` does for the current pointer
+    /// position. `pos` is in global viewport coordinates; disabled widgets,
+    /// non-interactive widgets, and layers that are currently blocked from
+    /// interaction are filtered out.
+    #[must_use]
+    pub fn hit_test_last_pass(&self, pos: Pos2) -> crate::WidgetHits {
+        self.read(|ctx| {
+            let Some(viewport) = ctx.viewports.get(&ctx.viewport_id()) else {
+                return crate::WidgetHits::default();
+            };
+            // Areas that are not interactable are click-through: skip them in
+            // the hit-test, like `begin_pass` does.
+            let mut layers: Vec<LayerId> = viewport
+                .prev_pass
+                .widgets
+                .layer_ids()
+                .filter(|layer_id| ctx.memory.areas().is_interactable(*layer_id))
+                .collect();
+            layers.sort_by(|&a, &b| ctx.memory.areas().compare_order(a, b));
+            let interact_radius = ctx.memory.options.style().interaction.interact_radius;
+            crate::hit_test::hit_test(
+                &viewport.prev_pass.widgets,
+                &layers,
+                &ctx.memory.to_global,
+                pos,
+                interact_radius,
+            )
+        })
+    }
+
+    /// The interactive widget rectangles of the previous pass, with disabled
+    /// widgets, non-interactive widgets, and layers that are currently blocked
+    /// from interaction filtered out. The returned rectangles are in global
+    /// viewport coordinates, with layer transforms applied.
     ///
     /// This is meant for integrations that must declare platform input regions
     /// before pointer events can be delivered to egui, such as transparent or
@@ -1912,6 +1966,21 @@ impl Context {
     pub fn request_repaint_after_for(&self, duration: Duration, id: ViewportId) {
         let cause = RepaintCause::new();
         self.write(|ctx| ctx.request_repaint_after(duration, id, cause));
+    }
+
+    /// Request that the backend does not wake solely because of this request
+    /// before the specified duration has elapsed.
+    ///
+    /// Unlike [`Self::request_repaint_after_for`], this does not bring the
+    /// deadline forward by the predicted frame time. Other events or repaint
+    /// requests may still wake the viewport sooner.
+    ///
+    /// This is intended for integrations that need a real minimum cadence,
+    /// such as coalescing high-frequency pointer or wheel input.
+    #[track_caller]
+    pub fn request_repaint_after_at_least_for(&self, duration: Duration, id: ViewportId) {
+        let cause = RepaintCause::new();
+        self.write(|ctx| ctx.request_repaint_after_at_least(duration, id, cause));
     }
 
     /// Was a repaint requested last pass for the current viewport?
@@ -4404,6 +4473,43 @@ fn warn_if_rect_changes_id(
 #[cfg(test)]
 mod test {
     use super::Context;
+
+    fn warmed_context() -> Context {
+        let ctx = Context::default();
+        for _ in 0..2 {
+            ctx.run_ui(crate::RawInput::default(), |_ui| {})
+                .drop_without_applying_deltas();
+        }
+        ctx
+    }
+
+    fn capture_repaint_delays(
+        ctx: &Context,
+    ) -> std::sync::Arc<crate::mutex::Mutex<Vec<std::time::Duration>>> {
+        let delays = std::sync::Arc::new(crate::mutex::Mutex::new(Vec::new()));
+        let captured = std::sync::Arc::clone(&delays);
+        ctx.set_request_repaint_callback(move |info| {
+            captured.lock().push(info.delay);
+        });
+        delays
+    }
+
+    #[test]
+    fn request_repaint_after_at_least_preserves_a_short_delay() {
+        let ctx = warmed_context();
+        let delays = capture_repaint_delays(&ctx);
+        let delay = std::time::Duration::from_millis(10);
+        let output = ctx.run_ui(
+            crate::RawInput {
+                predicted_dt: 0.05,
+                ..Default::default()
+            },
+            |_ui| ctx.request_repaint_after_at_least_for(delay, crate::ViewportId::ROOT),
+        );
+        output.drop_without_applying_deltas();
+
+        assert_eq!(delays.lock().as_slice(), [delay]);
+    }
 
     #[test]
     fn test_single_pass() {
