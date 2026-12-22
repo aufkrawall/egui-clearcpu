@@ -1,0 +1,36 @@
+# The fork's own gate. Upstream's workflows in this folder are kept unchanged and are meant to
+# stay disabled in this repository; see llm-wiki/build.md.
+name: clearcpu gate
+
+on:
+  push:
+    branches: [clearcpu]
+  pull_request:
+    branches: [clearcpu]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    name: check_fork.py (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        # The version comes from the `rust-toolchain` file.
+        run: rustup toolchain install
+      - name: Install packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python scripts/check_fork.py
