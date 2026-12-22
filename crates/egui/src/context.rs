@@ -1696,6 +1696,40 @@ impl Context {
         .map(|widget_rect| self.get_response(widget_rect))
     }
 
+    /// Hit-test the widgets of the previous pass at `pos`.
+    ///
+    /// CLEARCPU (#11): answers "would the hovered widgets change if the
+    /// pointer were at `pos`?" between frames, without running a pass, by
+    /// hit-testing exactly as `begin_pass` does for the current pointer
+    /// position. `pos` is in global viewport coordinates; disabled widgets,
+    /// non-interactive widgets, and layers that are currently blocked from
+    /// interaction are filtered out.
+    #[must_use]
+    pub fn hit_test_last_pass(&self, pos: Pos2) -> crate::WidgetHits {
+        self.read(|ctx| {
+            let Some(viewport) = ctx.viewports.get(&ctx.viewport_id()) else {
+                return crate::WidgetHits::default();
+            };
+            // Areas that are not interactable are click-through: skip them in
+            // the hit-test, like `begin_pass` does.
+            let mut layers: Vec<LayerId> = viewport
+                .prev_pass
+                .widgets
+                .layer_ids()
+                .filter(|layer_id| ctx.memory.areas().is_interactable(*layer_id))
+                .collect();
+            layers.sort_by(|&a, &b| ctx.memory.areas().compare_order(a, b));
+            let interact_radius = ctx.memory.options.style().interaction.interact_radius;
+            crate::hit_test::hit_test(
+                &viewport.prev_pass.widgets,
+                &layers,
+                &ctx.memory.to_global,
+                pos,
+                interact_radius,
+            )
+        })
+    }
+
     /// Rectangles that could receive pointer input in the last completed pass.
     ///
     /// This exposes the same widget rectangles egui uses for hit-testing, after
