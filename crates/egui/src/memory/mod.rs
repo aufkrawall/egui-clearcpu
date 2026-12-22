@@ -533,6 +533,13 @@ pub(crate) struct Focus {
     /// The top-most modal layer from the current frame.
     top_modal_layer_current_frame: Option<LayerId>,
 
+    /// Focusable widgets encountered on the current top modal layer, in Tab order.
+    modal_interested: Vec<Id>,
+
+    /// Focusable widgets on layers above the top modal one: the menus and
+    /// pickers the dialog opened, and whatever else is drawn over it.
+    above_modal_interested: Vec<Id>,
+
     /// A cache of widget IDs that are interested in focus with their corresponding rectangles.
     focus_widgets_cache: IdMap<Rect>,
 }
@@ -583,6 +590,8 @@ impl Focus {
     }
 
     fn begin_pass(&mut self, new_input: &crate::data::input::RawInput) {
+        self.modal_interested.clear();
+        self.above_modal_interested.clear();
         self.id_two_frames_ago = self.id_previous_frame;
         self.id_previous_frame = self.focused();
         if let Some(widget) = self.widget_next_frame.take() {
@@ -649,6 +658,24 @@ impl Focus {
     }
 
     pub(crate) fn end_pass(&mut self, used_ids: &IdMap<Rect>) {
+        if self.top_modal_layer_current_frame.is_some() {
+            if self.give_to_next {
+                self.focused_widget = self
+                    .modal_interested
+                    .first()
+                    .map(|id| FocusWidget::new(*id).via(FocusDirection::Next));
+                self.give_to_next = false;
+            }
+            if self.widget_next_frame.is_some_and(|widget| {
+                !self.modal_interested.contains(&widget.id)
+                    && !self.above_modal_interested.contains(&widget.id)
+            }) {
+                self.widget_next_frame = self
+                    .modal_interested
+                    .last()
+                    .map(|id| FocusWidget::new(*id).via(FocusDirection::Previous));
+            }
+        }
         if self.focus_direction.is_cardinal()
             && let Some(found_widget) = self.find_widget_in_direction(used_ids)
         {
@@ -927,8 +954,7 @@ impl Memory {
     ///
     /// You must first give focus to the widget before calling this.
     pub fn set_focus_lock_filter(&mut self, id: Id, event_filter: EventFilter) {
-        if self.had_focus_last_frame(id)
-            && self.has_focus(id)
+        if self.has_focus(id)
             && let Some(focused) = &mut self.focus_mut().focused_widget
             && focused.id == id
         {
@@ -987,6 +1013,7 @@ impl Memory {
         let focus = self.focus_mut();
         if focus.focused() == Some(id) {
             focus.focused_widget = None;
+            focus.give_to_next = false;
         }
     }
 
@@ -1002,7 +1029,11 @@ impl Memory {
 
     /// Move keyboard focus in a specific direction.
     pub fn move_focus(&mut self, direction: FocusDirection) {
-        self.focus_mut().focus_direction = direction;
+        let focus = self.focus_mut();
+        focus.focus_direction = direction;
+        if direction == FocusDirection::None {
+            focus.give_to_next = false;
+        }
     }
 
     /// Returns true if
@@ -1043,7 +1074,14 @@ impl Memory {
         if !self.allows_interaction(layer_id) {
             return;
         }
-        self.focus_mut().interested_in_focus(id);
+        let focus = self.focus_mut();
+        match focus.top_modal_layer_current_frame {
+            Some(modal) if modal == layer_id => focus.modal_interested.push(id),
+            // `allows_interaction` above already refused layers below the modal.
+            Some(_) => focus.above_modal_interested.push(id),
+            None => {}
+        }
+        focus.interested_in_focus(id);
     }
 
     /// The navigation request after applying the focused widget's event filter.
