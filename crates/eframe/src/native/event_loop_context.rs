@@ -28,6 +28,10 @@ impl Drop for EventLoopGuard {
 
 // Helper function to safely use the current event loop
 #[expect(unsafe_code)]
+#[cfg_attr(
+    not(any(feature = "glow", feature = "wgpu_no_default_features")),
+    expect(dead_code)
+)]
 pub fn with_current_event_loop<F, R>(f: F) -> Option<R>
 where
     F: FnOnce(&ActiveEventLoop) -> R,

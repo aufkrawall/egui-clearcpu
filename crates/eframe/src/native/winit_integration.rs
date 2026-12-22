@@ -254,6 +254,13 @@ pub trait WinitApp {
         mode: PassMode,
     ) -> crate::Result<EventResult>;
 
+    /// CLEARCPU (#22): the earliest time the next frame of `window_id` may start, for
+    /// a backend nothing else paces. `None` (the default) means the present itself or the
+    /// compositor's frame callback already paces the frames.
+    fn next_frame_due(&self, _window_id: WindowId) -> Option<std::time::Instant> {
+        None
+    }
+
     fn suspended(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<EventResult>;
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<EventResult>;
@@ -296,6 +303,10 @@ pub enum EventResult {
     RepaintAt(WindowId, Instant),
 
     /// Causes a save of the client state when the persistence feature is enabled.
+    #[cfg_attr(
+        not(any(feature = "glow", feature = "wgpu_no_default_features")),
+        expect(dead_code)
+    )]
     Save,
 
     /// Starts the process of ending eframe execution whilst allowing for proper

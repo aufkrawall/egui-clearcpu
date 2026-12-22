@@ -191,7 +191,11 @@ pub use web::{WebLogger, WebRunner};
 // When compiling natively
 
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+#[cfg(any(
+    feature = "glow",
+    feature = "wgpu_no_default_features",
+    feature = "software"
+))]
 mod native;
 
 #[cfg(target_os = "macos")]
@@ -199,20 +203,70 @@ mod native;
 pub use native::macos::WindowChromeMetrics;
 
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+#[cfg(any(
+    feature = "glow",
+    feature = "wgpu_no_default_features",
+    feature = "software"
+))]
 pub use native::run::EframeWinitApplication;
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
-#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+#[cfg(any(
+    feature = "glow",
+    feature = "wgpu_no_default_features",
+    feature = "software"
+))]
 pub use native::run::EframePumpStatus;
 
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+#[cfg(any(
+    feature = "glow",
+    feature = "wgpu_no_default_features",
+    feature = "software"
+))]
 #[cfg(feature = "persistence")]
 pub use native::file_storage::storage_dir;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod icon_data;
+
+/// CLEARCPU: per-frame timing and tile-damage statistics for the software
+/// renderer, for an app's own diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SoftwareFrameStats {
+    /// Total frames executed in the window.
+    pub frames: u64,
+    /// Frames skipped because zero tiles changed.
+    pub skipped_damage: u64,
+    /// Sum of dirty 64x64 tiles across painted frames.
+    pub dirty_tiles: u64,
+    /// Sum of total 64x64 tiles across painted frames.
+    pub total_tiles: u64,
+    /// Sum of egui pass durations in nanoseconds.
+    pub pass_ns_sum: u64,
+    /// Maximum egui pass duration in nanoseconds.
+    pub pass_ns_max: u64,
+    /// Sum of software rasterizer durations in nanoseconds.
+    pub paint_ns_sum: u64,
+    /// Maximum software rasterizer duration in nanoseconds.
+    pub paint_ns_max: u64,
+    /// Sum of `softbuffer` present durations in nanoseconds.
+    pub present_ns_sum: u64,
+    /// Maximum `softbuffer` present duration in nanoseconds.
+    pub present_ns_max: u64,
+}
+
+/// CLEARCPU: take and reset accumulated software-renderer frame stats.
+pub fn software_frame_stats_take() -> SoftwareFrameStats {
+    #[cfg(all(feature = "software", not(target_arch = "wasm32")))]
+    {
+        native::software_frame_stats_take()
+    }
+    #[cfg(not(all(feature = "software", not(target_arch = "wasm32"))))]
+    {
+        SoftwareFrameStats::default()
+    }
+}
 
 // ----------------------------------------------------------------------------
 
@@ -228,10 +282,18 @@ pub(crate) fn maybe_attach_inspection_plugin(ctx: &egui::Context, label: Option<
 
 /// Fallback for native builds without the `inspection` feature. Logs warning if inspection env
 /// var was set.
+///
+/// CLEARCPU: `software` is included because the CPU renderer is a full
+/// native integration that calls this function; without it, a
+/// software-only build (no glow/wgpu) failed to compile.
 #[cfg(all(
     not(feature = "inspection"),
     not(target_arch = "wasm32"),
-    any(feature = "glow", feature = "wgpu_no_default_features")
+    any(
+        feature = "glow",
+        feature = "wgpu_no_default_features",
+        feature = "software"
+    )
 ))]
 pub(crate) fn maybe_attach_inspection_plugin(_ctx: &egui::Context, _label: Option<String>) {
     if let Ok(value) = std::env::var("EGUI_INSPECTION")
@@ -288,7 +350,11 @@ pub(crate) fn maybe_attach_inspection_plugin(_ctx: &egui::Context, _label: Optio
 /// # Errors
 /// This function can fail if we fail to set up a graphics context.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+#[cfg(any(
+    feature = "glow",
+    feature = "wgpu_no_default_features",
+    feature = "software"
+))]
 #[allow(clippy::allow_attributes, clippy::needless_pass_by_value)]
 pub fn run_native(
     app_name: &str,
@@ -306,7 +372,11 @@ pub fn run_native(
 /// # Errors
 /// This function can fail if we fail to set up a graphics context.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+#[cfg(any(
+    feature = "glow",
+    feature = "wgpu_no_default_features",
+    feature = "software"
+))]
 #[allow(clippy::allow_attributes, clippy::needless_pass_by_value)]
 pub fn run_native_ext(
     app_name: &str,
@@ -317,6 +387,12 @@ pub fn run_native_ext(
     let renderer = init_native(app_name, &mut native_options);
 
     match renderer {
+        #[cfg(feature = "software")]
+        Renderer::Software => {
+            log::debug!("Using the software (CPU) renderer");
+            native::run::run_software(app_name, native_options, egui_ctx, app_creator)
+        }
+
         #[cfg(feature = "glow")]
         Renderer::Glow => {
             log::debug!("Using the glow renderer");
@@ -377,7 +453,11 @@ pub fn run_native_ext(
 ///
 /// See the `external_eventloop` example for a more complete example.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+#[cfg(any(
+    feature = "glow",
+    feature = "wgpu_no_default_features",
+    feature = "software"
+))]
 pub fn create_native<'a>(
     app_name: &str,
     mut native_options: NativeOptions,
@@ -387,6 +467,17 @@ pub fn create_native<'a>(
     let renderer = init_native(app_name, &mut native_options);
 
     match renderer {
+        #[cfg(feature = "software")]
+        Renderer::Software => {
+            log::debug!("Using the software (CPU) renderer");
+            EframeWinitApplication::new(native::run::create_software(
+                app_name,
+                native_options,
+                app_creator,
+                event_loop,
+            ))
+        }
+
         #[cfg(feature = "glow")]
         Renderer::Glow => {
             log::debug!("Using the glow renderer");
@@ -412,7 +503,11 @@ pub fn create_native<'a>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+#[cfg(any(
+    feature = "glow",
+    feature = "wgpu_no_default_features",
+    feature = "software"
+))]
 fn init_native(app_name: &str, native_options: &mut NativeOptions) -> Renderer {
     #[cfg(not(feature = "__screenshot"))]
     assert!(
@@ -432,6 +527,8 @@ fn init_native(app_name: &str, native_options: &mut NativeOptions) -> Renderer {
     #[cfg(all(feature = "glow", feature = "wgpu_no_default_features"))]
     {
         match native_options.renderer {
+            #[cfg(feature = "software")]
+            Renderer::Software => "software",
             Renderer::Glow => "glow",
             Renderer::Wgpu => "wgpu",
         };
@@ -479,7 +576,11 @@ fn init_native(app_name: &str, native_options: &mut NativeOptions) -> Renderer {
 /// # Errors
 /// This function can fail if we fail to set up a graphics context.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+#[cfg(any(
+    feature = "glow",
+    feature = "wgpu_no_default_features",
+    feature = "software"
+))]
 pub fn run_ui_native(
     app_name: &str,
     native_options: NativeOptions,
