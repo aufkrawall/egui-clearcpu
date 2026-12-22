@@ -1,5 +1,49 @@
 # 🖌 egui: an easy-to-use GUI in pure Rust
 
+> **Fork notice.** This is [aufkrawall/egui-clearcpu](https://github.com/aufkrawall/egui-clearcpu),
+> an unofficial fork of [emilk/egui](https://github.com/emilk/egui). It adds:
+>
+> - **ClearType-style sub-pixel text** for the CPU renderer and for `egui-wgpu` on devices with
+>   dual-source blending
+> - **A native CPU renderer** (`eframe::Renderer::Software`) that needs no GPU, driver or shader
+>   compiler and repaints only what changed
+> - **Lower idle and input load:** pointer and wheel repaints follow the display refresh rate, and
+>   a hidden window releases its GPU memory
+> - **Keyboard and accessibility fixes:** modal windows, keyboard menus, focus handling and AccessKit
+>   parents
+>
+> The default branch `clearcpu` is egui **0.38.1** plus newer commits from upstream's `main` (up to
+> 2026-12-17) and one commit per topic; `main` mirrors upstream. [FORK.md](FORK.md) lists every
+> change with its reason, including the behaviour changes, and
+> [FORK-CHANGELOG.md](FORK-CHANGELOG.md) lists the releases.
+>
+> The crates are not on crates.io and keep their upstream names. Patch **all** of the ones in your
+> `Cargo.lock`, or two incompatible copies of egui end up in the build:
+>
+> ```toml
+> [dependencies]
+> eframe = { version = "0.38.1", features = ["software"] }
+>
+> [patch.crates-io]
+> ecolor = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.1" }
+> eframe = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.1" }
+> egui = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.1" }
+> egui-wgpu = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.1" }
+> egui-winit = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.1" }
+> egui_glow = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.1" }
+> emath = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.1" }
+> epaint = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.1" }
+> epaint_default_fonts = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.1" }
+> ```
+>
+> Select the CPU renderer with `NativeOptions::renderer`. Sub-pixel text is off by default; see
+> [when an app may turn it on](llm-wiki/render-pipeline.md#what-the-app-has-to-decide). Pin a tag
+> or commit: the branch is rebased onto newer egui versions.
+>
+> Used by [TaskMan](https://github.com/aufkrawall/taskman). Please report problems with this fork
+> here, not to upstream. The license is unchanged: MIT OR Apache-2.0. Everything below is
+> upstream's README, and its badges describe upstream.
+
 [<img alt="github" src="https://img.shields.io/badge/github-emilk/egui-8da0cb?logo=github" height="20">](https://github.com/emilk/egui)
 [![Latest version](https://img.shields.io/crates/v/egui.svg)](https://crates.io/crates/egui)
 [![Documentation](https://docs.rs/egui/badge.svg)](https://docs.rs/egui)
