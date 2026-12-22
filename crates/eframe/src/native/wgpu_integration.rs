@@ -795,7 +795,17 @@ impl WgpuWinitRunning<'_> {
 
         egui_winit.handle_platform_output_with_event_loop(window, event_loop, platform_output);
 
-        let vsync_secs = if is_visible {
+        // The app's final root `Visible(..)` decides eframe's first-frame reveal.
+        let reveal_first_frame = match viewport_output.get(&ViewportId::ROOT) {
+            Some(output) => first_frame_reveal_from_commands(&output.commands),
+            None => true,
+        };
+        // CLEARCPU: do not present on the first frame when the app
+        // explicitly requested `Visible(false)` (e.g. `--minimized-to-tray`);
+        // presenting on Wayland immediately maps the surface for one frame.
+        let should_present = is_visible && (!integration.is_first_frame || reveal_first_frame);
+
+        let vsync_secs = if should_present {
             let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
             let mut screenshot_commands = vec![];
@@ -842,7 +852,7 @@ impl WgpuWinitRunning<'_> {
                 }
             }
 
-            integration.post_rendering(window);
+            integration.post_rendering(window, reveal_first_frame);
 
             vsync_secs
         } else {
@@ -1114,6 +1124,16 @@ fn create_window(
     let window = egui_winit::create_window(egui_ctx, event_loop, &viewport_builder)?;
     epi_integration::apply_window_settings(&window, window_settings);
     Ok((window, viewport_builder))
+}
+
+fn first_frame_reveal_from_commands(commands: &[egui::ViewportCommand]) -> bool {
+    let mut reveal = true;
+    for command in commands {
+        if let egui::ViewportCommand::Visible(visible) = command {
+            reveal = *visible;
+        }
+    }
+    reveal
 }
 
 /// Is this viewport, or any of its (transitive) descendant viewports, visible?
