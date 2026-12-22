@@ -556,7 +556,10 @@ impl ContextImpl {
         self.update_fonts_mut();
 
         if let Some(delay) = repaint_after {
-            self.request_repaint_after(delay, viewport_id, RepaintCause::new());
+            // Input-driven follow-up frames specify the minimum time until the
+            // next useful input sample. Subtracting the predicted frame time
+            // can collapse a high-refresh cadence all the way to zero.
+            self.request_repaint_after_at_least(delay, viewport_id, RepaintCause::new());
         }
     }
 
@@ -4509,6 +4512,33 @@ mod test {
         output.drop_without_applying_deltas();
 
         assert_eq!(delays.lock().as_slice(), [delay]);
+    }
+
+    #[test]
+    fn wheel_smoothing_keeps_the_predicted_refresh_delay_at_high_refresh_rates() {
+        let ctx = warmed_context();
+        let delays = capture_repaint_delays(&ctx);
+
+        let refresh = 1.0 / 240.0;
+        let output = ctx.run_ui(
+            crate::RawInput {
+                predicted_dt: refresh,
+                events: vec![crate::Event::MouseWheel {
+                    unit: crate::MouseWheelUnit::Line,
+                    delta: crate::vec2(0.0, 1.0),
+                    phase: crate::TouchPhase::Move,
+                    modifiers: crate::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |_ui| {},
+        );
+        output.drop_without_applying_deltas();
+
+        assert_eq!(
+            delays.lock().as_slice(),
+            [std::time::Duration::from_secs_f32(refresh)]
+        );
     }
 
     #[test]
