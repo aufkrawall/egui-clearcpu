@@ -1,6 +1,9 @@
 //! Everything related to text, fonts, text layout, cursors etc.
 
 pub mod cursor;
+// CLEARCPU: sub-pixel (LCD) glyph coverage.
+pub mod subpixel;
+pub use subpixel::{LcdFilter, SubpixelMode};
 mod font;
 mod fonts;
 mod index;
@@ -51,6 +54,66 @@ pub struct TextOptions {
     ///
     /// Default: `true`.
     pub subpixel_binning: bool,
+
+    /// CLEARCPU: rasterize glyphs with per-channel (LCD sub-pixel) coverage.
+    ///
+    /// This changes what an atlas texel *means*, so it is a contract with the renderer
+    /// rather than a quality setting -- see [`crate::text::SubpixelMode`]. Only enable it
+    /// when the active backend blends each channel against its own coverage. The software
+    /// renderer always can; WGPU needs dual-source blending. A renderer that multiplies
+    /// the atlas as an ordinary premultiplied texture draws rainbow-tinted text. LCD
+    /// coverage uses `(cov_r, cov_g, cov_b, 0)`; alpha is a tag, never coverage.
+    ///
+    /// Default: [`SubpixelMode::Off`].
+    pub subpixel: SubpixelMode,
+
+    /// CLEARCPU: the FIR filter applied across sub-pixel samples.
+    ///
+    /// Unused when [`Self::subpixel`] is off.
+    pub lcd_filter: LcdFilter,
+
+    /// CLEARCPU: blend per-channel coverage toward grayscale.
+    ///
+    /// `1.0` is full sub-pixel rendering, `0.0` is grayscale. Mirrors `DirectWrite`'s
+    /// `ClearType` level, which users set in the `ClearType` tuner.
+    ///
+    /// Default: `1.0`.
+    pub cleartype_level: f32,
+
+    /// CLEARCPU: gamma of the text blend space.
+    ///
+    /// Strictly a *blend*-time value -- it does not affect how glyphs are rasterized, so
+    /// changing it invalidates the atlas for nothing. It lives here anyway because this
+    /// is the one channel a renderer can read the text configuration from, and it is only
+    /// ever changed when the user picks a different smoothing profile, which rebuilds the
+    /// atlas regardless.
+    ///
+    /// Windows' default is 1.8. Lower renders thinner on dark surfaces and heavier on light
+    /// surfaces. The software renderer applies the full nonlinear destination-gamma model;
+    /// the WGPU dual-source path calibrates both `Unorm` and `sRGB` blend weights against
+    /// [`Self::text_background_luma`] (or foreground polarity when negative) to match it
+    /// without framebuffer reads.
+    pub text_gamma: f32,
+
+    /// CLEARCPU: enhanced-contrast boost applied to coverage before blending.
+    ///
+    /// Windows' default is 0.5. Zero renders thinner.
+    pub text_contrast: f32,
+
+    /// CLEARCPU: expected sRGB background luminance (`0.0..=1.0`), or `-1.0` when
+    /// unknown (polarity is then judged against `0.5`).
+    ///
+    /// Two consumers: the GPU fixed-function LCD blend calibrates against it, and
+    /// [`crate::FontColorTransferFunction::PolarityGamma`] uses it to decide whether a text
+    /// colour is light-on-dark or dark-on-light.
+    pub text_background_luma: f32,
+
+    /// CLEARCPU: expected sRGB luminance (`0.0..=1.0`) of the surface under text whose
+    /// polarity opposes [`Self::text_background_luma`] -- light text in a light theme sits on
+    /// a dark toast or badge, not on the page -- or `-1.0` when unknown (the GPU LCD blend
+    /// then assumes the pure black/white endpoint). When known, text polarity splits at the
+    /// midpoint of the two surfaces ([`crate::polarity_split`]).
+    pub text_inverse_background_luma: f32,
 }
 
 impl Default for TextOptions {
@@ -60,6 +123,13 @@ impl Default for TextOptions {
             color_transfer_function: crate::FontColorTransferFunction::default(),
             font_hinting: true,
             subpixel_binning: true,
+            subpixel: SubpixelMode::Off,
+            lcd_filter: LcdFilter::FREETYPE_DEFAULT,
+            cleartype_level: 1.0,
+            text_gamma: 1.8,
+            text_contrast: 0.5,
+            text_background_luma: -1.0,
+            text_inverse_background_luma: -1.0,
         }
     }
 }
