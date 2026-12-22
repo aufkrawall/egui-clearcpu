@@ -349,6 +349,20 @@ impl Painter {
 
         let width = surface_state.width;
         let height = surface_state.height;
+        if width == 0 || height == 0 {
+            return;
+        }
+
+        let Some(default_config) =
+            surface_state
+                .surface
+                .get_default_config(&render_state.adapter, width, height)
+        else {
+            log::warn!(
+                "The surface isn't supported by this adapter or has invalid size ({width}x{height})"
+            );
+            return;
+        };
 
         let mut surf_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -356,10 +370,7 @@ impl Painter {
             present_mode,
             alpha_mode: surface_state.alpha_mode,
             view_formats: vec![render_state.target_format],
-            ..surface_state
-                .surface
-                .get_default_config(&render_state.adapter, width, height)
-                .expect("The surface isn't supported by this adapter")
+            ..default_config
         };
 
         if let Some(desired_maximum_frame_latency) = desired_maximum_frame_latency {
@@ -377,6 +388,8 @@ impl Painter {
     ///
     /// Used to recover from [`wgpu::CurrentSurfaceTexture::Lost`], where reconfiguring the
     /// existing surface object cannot recover.
+    ///
+    /// On an error the viewport has no surface, and [`Self::set_window`] will try again.
     fn recreate_surface(
         &mut self,
         viewport_id: ViewportId,
@@ -839,6 +852,9 @@ impl Painter {
             && let Err(err) = self.recreate_surface(viewport_id, window)
         {
             log::error!("Failed to recreate surface for {viewport_id:?}: {err}");
+            // CLEARCPU: the next frame's `set_window` creates the missing surface.
+            self.context
+                .request_repaint_after_for(core::time::Duration::from_millis(100), viewport_id);
             return vsync_sec;
         }
 
@@ -854,6 +870,9 @@ impl Painter {
         let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
             return vsync_sec;
         };
+        if surface_state.width == 0 || surface_state.height == 0 {
+            return vsync_sec;
+        }
 
         let mut encoder =
             render_state
@@ -934,7 +953,20 @@ impl Painter {
                         surface_state.needs_recreate = true;
                         self.context.request_repaint_of(viewport_id);
                     }
-                    SurfaceErrorAction::SkipFrame => {}
+                    SurfaceErrorAction::SkipFrame => {
+                        // On D3D12 and Vulkan under heavy memory or GPU contention,
+                        // acquiring the next swapchain texture can transiently time
+                        // out. Schedule a bounded retry repaint so the window
+                        // recovers on its own instead of staying frozen on the old
+                        // frame until unrelated input arrives; never wake on
+                        // `Occluded` (minimized / hidden windows must stay idle).
+                        if matches!(other, wgpu::CurrentSurfaceTexture::Timeout) {
+                            self.context.request_repaint_after_for(
+                                core::time::Duration::from_millis(50),
+                                viewport_id,
+                            );
+                        }
+                    }
                 }
                 if !capture {
                     return vsync_sec;

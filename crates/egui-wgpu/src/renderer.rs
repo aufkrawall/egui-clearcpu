@@ -1466,16 +1466,23 @@ impl Renderer {
             })
         });
 
-        queue_write_data_to_texture(&texture, origin);
+        // Checked before the upload, because `write_texture` rejects an out-of-bounds region
+        // itself and would hide which delta was wrong. A partial update has to stay inside the
+        // texture it writes into; a full update (re)creates the texture at exactly the delta's
+        // size above, so it has no region to check and glyph UVs (normalized by the CPU atlas
+        // size) cannot disagree with the texture.
+        if let Some([x, y]) = image_delta.pos {
+            debug_assert!(
+                x + width as usize <= texture.width() as usize
+                    && y + height as usize <= texture.height() as usize,
+                "egui texture {id:?}: GPU texture is {}x{} but the delta is {width}x{height} at \
+                 ({x}, {y})",
+                texture.width(),
+                texture.height(),
+            );
+        }
 
-        // A full update must (re)create the texture at exactly the delta's size,
-        // or glyph UVs (normalized by the CPU atlas size) will sample the wrong rows.
-        debug_assert!(
-            image_delta.pos.is_some() || [texture.width(), texture.height()] == [width, height],
-            "egui texture {id:?}: GPU texture is {}x{} but full delta is {width}x{height}",
-            texture.width(),
-            texture.height(),
-        );
+        queue_write_data_to_texture(&texture, origin);
 
         self.textures.insert(
             id,
