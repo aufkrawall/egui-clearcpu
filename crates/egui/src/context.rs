@@ -4266,10 +4266,31 @@ impl Context {
         })
     }
 
-    pub(crate) fn register_accesskit_parent(&self, id: Id, parent_id: Id) {
+    /// Attach a custom-painted accessible node to its semantic parent.
+    /// Register the relationship before creating the child node.
+    pub fn register_accesskit_parent(&self, id: Id, parent_id: Id) {
         self.write(|ctx| {
             if let Some(state) = ctx.viewport().this_pass.accesskit_state.as_mut() {
-                state.parent_map.insert(id, parent_id);
+                let old = state.parent_map.insert(id, parent_id);
+                if old != Some(parent_id) && state.nodes.contains_key(&id) {
+                    let child = id.accesskit_id();
+                    if let Some((_, previous)) = state
+                        .nodes
+                        .iter_mut()
+                        .find(|(_, node)| node.children().contains(&child))
+                    {
+                        let children: Vec<_> = previous
+                            .children()
+                            .iter()
+                            .copied()
+                            .filter(|candidate| *candidate != child)
+                            .collect();
+                        previous.set_children(children);
+                    }
+                    if let Some(parent) = state.nodes.get_mut(&parent_id) {
+                        parent.push_child(child);
+                    }
+                }
             }
         });
     }
@@ -4282,6 +4303,12 @@ impl Context {
     /// Disable generation of AccessKit tree updates in all future frames.
     pub fn disable_accesskit(&self) {
         self.write(|ctx| ctx.is_accesskit_enabled = false);
+    }
+
+    /// CLEARCPU: whether AccessKit tree generation is currently enabled.
+    #[must_use]
+    pub fn is_accesskit_enabled(&self) -> bool {
+        self.read(|ctx| ctx.is_accesskit_enabled)
     }
 }
 
