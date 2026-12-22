@@ -56,13 +56,15 @@ upstream, so a rebase is a checklist rather than an investigation.
 Numbered in the order the changes were first made. In-source `CLEARCPU (#n)` markers use
 these numbers, so keep them stable.
 
-### 0. Recursion limit for wgpu 30 (droppable)
+### 0. wgpu 31 and glow 0.18 (droppable)
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/egui-wgpu/src/lib.rs` | added `#![recursion_limit = "256"]` | wgpu 30's types exceed the default limit of 128 when rustc proves that they are `Send`. Newer compilers warn about it, and the warning will become an error (rust-lang/rust#159228). |
+| `Cargo.toml`, `Cargo.lock` | wgpu 30 -> 31, glow 0.17 -> 0.18 (the version of `wgpu-hal`), wasm-bindgen 0.2.130 (needed by wgpu) | Upstream is still on wgpu 30. |
+| `crates/egui-wgpu/src/{capture,renderer,winit}.rs`, `crates/eframe/src/web/web_painter_wgpu.rs`, `crates/egui_kittest/src/{texture_to_image,wgpu}.rs` | the new field of `TextureDescriptor`; `Queue::submit` returns an `Option`; `TextureFormat::is_srgb` is gone | API changes of wgpu 31 |
+| `scripts/setup_web.sh`, `.github/workflows/rust.yml` | the wasm-bindgen version | has to match `Cargo.toml` |
 
-Drop it once upstream has it. The lint fixes that used to be listed here are upstream now.
+Drop it once upstream has it (emilk/egui#9018).
 
 ### 1. `epaint`: reach the tessellator from outside
 

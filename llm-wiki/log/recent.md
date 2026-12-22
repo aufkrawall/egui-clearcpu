@@ -1,5 +1,12 @@
 # Recent Log
 
+## 2026-12-22 - wgpu 31 (0.38.1-clearcpu.3)
+
+- Upstream has not moved yet, so this is a patch of its own (#0). It took the place of the recursion
+  limit, which was tested without: no lint with Rust 1.95 and nightly 1.103.
+- Not updated, because upstream holds them back for a reason given in `Cargo.toml`: harfrust, skrifa,
+  vello_cpu, fontique, resvg. `windows` has to stay at the version of `wgpu-hal`.
+
 ## 2026-12-22 - smaller patches (0.38.1-clearcpu.2)
 
 - Looked at every patch: is it still needed, and is there less to carry for the same result? None could

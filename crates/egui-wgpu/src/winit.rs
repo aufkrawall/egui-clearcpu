@@ -99,13 +99,13 @@ impl SurfaceState {
 /// Not on wasm: there is no thread there, and the browser runs the callbacks by itself.
 #[cfg(not(target_arch = "wasm32"))]
 struct ReadbackWaiter {
-    submissions: std::sync::mpsc::Sender<wgpu::SubmissionIndex>,
+    submissions: std::sync::mpsc::Sender<Option<wgpu::SubmissionIndex>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ReadbackWaiter {
     fn new(device: wgpu::Device) -> std::io::Result<Self> {
-        let (submissions, rx) = std::sync::mpsc::channel::<wgpu::SubmissionIndex>();
+        let (submissions, rx) = std::sync::mpsc::channel::<Option<wgpu::SubmissionIndex>>();
         std::thread::Builder::new()
             .name("egui_wgpu_readback".to_owned())
             .spawn(move || {
@@ -120,10 +120,10 @@ impl ReadbackWaiter {
 
 /// Blocks until the GPU is done with `submission`, and runs its readback callbacks.
 #[cfg(not(target_arch = "wasm32"))]
-fn wait_for_readback(device: &wgpu::Device, submission: wgpu::SubmissionIndex) {
+fn wait_for_readback(device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>) {
     profiling::function_scope!();
     if let Err(err) = device.poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
+        submission_index: submission,
         timeout: None,
     }) {
         log::warn!("Failed to wait for the screenshot readback: {err}");
@@ -936,6 +936,7 @@ impl Painter {
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                             | wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[depth_format],
+                        texture_binding_view_dimension: None,
                     })
                     .create_view(&wgpu::TextureViewDescriptor::default()),
             );
@@ -963,6 +964,7 @@ impl Painter {
                         format: texture_format,
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                         view_formats: &[texture_format],
+                        texture_binding_view_dimension: None,
                     })
                     .create_view(&wgpu::TextureViewDescriptor::default()),
             );

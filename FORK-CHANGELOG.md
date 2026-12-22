@@ -5,6 +5,14 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 
 ## Unreleased
 
+## 0.38.1-clearcpu.3 - 2026-12-22
+
+### Changed
+
+- **wgpu 31 and glow 0.18** instead of 30 and 0.17. An app that names these crates itself has to move
+  along. See wgpu's changelog for its API changes.
+- The recursion limit in `egui-wgpu` is gone, because wgpu 31 does not need it.
+
 ## 0.38.1-clearcpu.2 - 2026-12-22
 
 Same upstream version as before, with fewer and smaller changes to upstream's files.
