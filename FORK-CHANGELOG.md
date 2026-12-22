@@ -5,6 +5,23 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 
 ## Unreleased
 
+## 0.38.1-clearcpu.2 - 2026-12-22
+
+Same upstream version as before, with fewer and smaller changes to upstream's files.
+
+### Changed
+
+- **wgpu API:** `RenderState::renderer` is the same field as in upstream again. Gone are
+  `RenderState::ensure_renderer`, `create_without_renderer` and `supports_subpixel_text` (use
+  `Renderer::supports_subpixel_text(&device)`), `Painter::ensure_renderer`, `needs_primer` and
+  `subpixel_text`.
+- **GPU memory:** eframe uses upstream's device limits and memory hints again. Apps that want less can
+  set them in `WgpuSetupCreateNew::device_descriptor`. Vertex and index buffers no longer shrink.
+- **wgpu logs:** one line for each new device and one for the pipelines replace the start-up summary
+  and "Revealing the window".
+- **Zoom and scroll in one frame:** if Ctrl is pressed or released between two wheel events of the same
+  frame, the last state counts for both, as in upstream.
+
 ## 0.38.1-clearcpu.1 - 2026-12-22
 
 Based on upstream's `main` of 2026-12-17: egui 0.38.1 plus newer commits

@@ -233,13 +233,32 @@ One line through winit's public API; on macOS/Android it is a no-op. On Wayland 
 
 **Coverage.** Pinned on Windows by `native::run::tests::event_loop_creation_unregisters_raw_mouse_and_keyboard_input`, which reads `GetRegisteredRawInputDevices` after `create_event_loop`. `eframe::create_native` with a caller-supplied event loop does not go through `create_event_loop` and is not covered; TaskMan uses `run_native`.
 
-### 10. `egui-winit`: coalesce pointer-move repaints and skip non-changing moves
+### 10. `egui-winit`: mouse moves repaint only when something changes
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/egui-winit/src/lib.rs` | the `WindowEvent::CursorMoved` arm no longer returns `repaint: true` unconditionally. A move is skipped entirely when its position in points is unchanged (sub-point jitter), when a trailing repaint is already armed (`has_armed_trailing`), or when the hover/interact targets under the pointer (`contains_pointer`, `click`, `drag` — catching `interact_radius` approaches) match the last painted frame (`Context::hit_test_last_pass`, #11, cached per `(pass_nr, last_pos)`) and the pointer remains inside any app-declared `POINTER_STABLE_RECT`. Remaining moves are coalesced by a `PointerMoveThrottle` to one frame per display refresh (monitor refresh rate cached for 2 s and invalidated on `Moved`/`Resized`/`ScaleFactorChanged`/`Focused(true)`, rates below 20 Hz rejected as Win32's `dmDisplayFrequency == 1` "hardware default" sentinel, fallback 60 Hz, floor 2 ms), arming one trailing repaint via `Context::request_repaint_after_for` so the final position is always painted. Consecutive `Event::PointerMoved` entries at the tail of `egui_input.events` are coalesced when no pointer button is down. Moves while a pointer button is down or egui is using the pointer always repaint immediately. New public items: `POINTER_STABLE_RECT`, `set_pointer_stable_rect`, `clear_pointer_stable_rect`, `PointerMoveStats`, `pointer_move_stats_take` | Upstream runs a full UI pass (layout, tessellation, paint) per `CursorMoved`, so a mouse reporting at up to 1 kHz drives up to 1 kHz frames; Windows Task Manager only repaints when a hover actually changes. With the throttle, `POINTER_STABLE_RECT` sub-widget skip, refresh-interval cache, and trailing short-circuit, moving over blank areas or within a single stable table cell repaints never and avoids `EnumDisplaySettingsExW` / hit-test churn, while hover-driven frames elsewhere are capped at the monitor refresh rate |
+| `crates/egui-winit/src/input_pacing.rs` | **new**: `InputPacing` decides for every `CursorMoved` whether to repaint, and when | Upstream runs a full UI pass for each one, and a mouse can send 1,000 per second. |
+| `crates/egui-winit/src/lib.rs` | the `CursorMoved` arm asks `InputPacing`; queued `PointerMoved` events are merged | the call site |
 
-The app sets `set_pointer_stable_rect` per frame where sub-widget pointer position changes output: table rows whose tooltip depends on the hovered cell/glyph pass that cell's or glyph's sub-rect, and chart hover readouts pass `Rect::NOTHING` so they keep repainting per move (throttled). Repeated calls in one frame intersect. The rect is `IdTypeMap` temp data cleared at frame start (`clear_pointer_stable_rect`). The trailing repaint goes through the existing `UserEvent::RequestRepaint` → `EventResult::RepaintAt` plumbing, so no `eframe` change is needed. The throttle lives per `egui_winit::State` (i.e. per window/viewport). **Behaviour change:** hover highlight and cursor-icon updates refresh only when the hovered/interact-radius target changes or exits the stable rect, and continuous pointer-anchored visuals at most once per display period — drags/clicks are unaffected (always immediate). Not upstreamable as is — upstream would want the cadence and the skip configurable. **Coverage:** `pointer_move_throttle_tests` in `egui-winit/src/lib.rs` pin the throttle decision table (first move immediate, dedupe, single armed trailing repaint, cadence restart, active-pointer bypass), `hover_target_change_detection` (including `interact_radius` proximity outside widget rect), `pointer_stable_rect_roundtrip_and_intersection`, `interval_cache_validity_and_invalidation`, `pointer_moved_coalescing_keeps_latest_and_preserves_button_order`, and `pointer_move_stats_record_decisions`.
+- A move does not repaint if the position in points is the same, or if the same widgets are under
+  the pointer as in the last pass (`Context::hit_test_last_pass`, #11, which includes
+  `interact_radius`).
+- Everything else repaints at once, and then at most once per display refresh. The last move is
+  always painted, by a repaint that is scheduled for the end of the interval.
+- A drag, or anything else that uses the pointer, is never delayed.
+- The refresh rate is asked for every 2 seconds, and again after the window moved, was resized or
+  got the focus. Rates below 20 Hz are ignored, because Windows reports 1 Hz for "the default of
+  the hardware".
+
+An app that changes its image while the pointer stays on one widget has to say so with
+`set_pointer_stable_rect`, for example for a table row whose tooltip depends on the cell. It
+passes the part that looks the same everywhere, or `Rect::NOTHING` for something that follows the
+pointer, and calls `clear_pointer_stable_rect` at the start of each frame.
+
+`pointer_move_stats_take` counts the decisions for an app's own diagnostics.
+
+**Behaviour change:** hover effects and cursor icons update as described above. Upstream would want
+this to be optional. **Coverage:** the tests in `input_pacing.rs`.
 
 ### 11. `egui`: public hit-test of the previous pass's widgets and AccessKit status
 
@@ -310,23 +329,18 @@ could end up blank, stale, invisible or unresponsive without any error surfacing
 and `window_focus_loss_releases_held_pointer_buttons_without_click` (egui-winit/egui), plus,
 in TaskMan, `fit_rect_keeps_windows_fully_inside_the_desktop` and `screen_repairs_ignore_dead_handles`.
 
-### 14. `egui-winit`: coalesce wheel repaint requests
+### 14. `egui-winit` + `egui`: wheel events repaint once per display refresh
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/egui-winit/src/lib.rs` | `WindowEvent::MouseWheel` no longer returns `repaint: true` unconditionally. A per-window `WheelRepaintThrottle` allows the first wheel event through immediately, then limits further wheel repaints to one per display refresh and arms exactly one trailing repaint through `Context::request_repaint_after_for`. Adjacent line-unit `Move` events with identical modifiers and source are summed componentwise in a `WheelEventBuffer`; pixel-unit and phased touchpad events remain individual events. Zero-delta Start/End/Cancel phases still request their delivery frame so touchpad scroll state cannot remain stale. `take_egui_input` supplies the measured display interval as `RawInput::predicted_dt` (the same plausibility floor as #10: a monitor value that is not a real frame rate falls back to the nominal cadence, because `request_repaint_after` subtracts `predicted_dt` from every widget delay). Buffered input is flushed before any non-wheel event and again in `take_egui_input`, preserving unit, modifier, phase and click order while the trailing frame carries the final accumulated delta. New `WheelRepaintStats` / `wheel_repaint_stats_take` counters report wheel, coalesced, immediate and trailing counts. A wheel report that asks for no repaint of its own still resolves an expired trailing token when a nonzero line delta is queued, so a token eframe dropped cannot hold the buffered notch back for an unrelated event; a report with no queued (or only a zero) delta stays a plain `Skip` and keeps the repaint budget for the next real notch. Scoped to non-Windows zero-delta `Move` reports, since `WM_MOUSEWHEEL` always carries a notch. | On Windows every wheel event caused a synchronous full UI pass, so a high-resolution or rapidly spinning wheel can run layout, tessellation, rasterization and presentation many times per display refresh. The cadence makes scrolling update at the rate that can be seen while keeping the immediate first response and a guaranteed final frame; line deltas are accumulated without changing horizontal/vertical direction, and point events are deliberately not summed because egui uses their per-event magnitude for touchpad smoothing |
-| `crates/egui/src/input_state/mod.rs` + `wheel_state.rs` | wheel-only Move input no longer counts as an immediate repaint trigger; Start/End/Cancel still do. Remaining line-wheel smoothing requests one frame at `predicted_dt`; any non-wheel event still requests an immediate frame. Scroll and zoom smoothing are tracked separately, so modifier groups in one batch cannot recolor the whole batch. End commits a same-pass Move before resetting touch state | The input state used to schedule back-to-back frames for every smoothing pass, bypassing the wheel throttle and keeping the UI at event frequency instead of the display cadence; batched modifier changes could also apply the wrong zoom mode |
+| `crates/egui-winit/src/input_pacing.rs` | wheel events use the same limiter as mouse moves (#10). `RawInput::predicted_dt` is the refresh interval of the display | A fast wheel ran the whole UI several times per refresh, on Windows even synchronously. |
+| `crates/egui/src/input_state/mod.rs` | `wants_repaint_after` asks for one frame per refresh while a notch is smoothed, instead of for the next frame at once | The smoothing would bypass the limiter. |
+| `crates/egui/src/input_state/wheel_state.rs` | `End` delivers the movement of the same frame instead of dropping it | With fewer frames, the last movement and the end of a gesture often arrive together. |
 
-**Coverage:** `wheel_repaint_tests` pins bursts and cadence, the final accumulated line
-delta, mixed units/axes/modifiers and order, touchpad phase preservation, click boundaries,
-zero-delta lifecycle phases, the exact callback delay on a high-refresh cadence, and the
-diagnostics counters. `input_state` tests pin wheel-only cadence versus mixed immediate input,
-zero-delta lifecycle delivery, Start+Move+End delta preservation, and per-event scroll/zoom
-splitting. The context test proves that a sub-16 ms smoothing delay reaches the integration unchanged,
-and the winit test advances past an unconsumed trailing token to prove it cannot wedge later
-wheel reports. A zero-delta report after a lost trailing token delivers the queued notch exactly
-once, and one with nothing to rescue keeps its repaint budget. The tests are deterministic and do
-not sleep.
+A wheel event without a movement does not repaint, unless it starts or ends a gesture.
+`wheel_repaint_stats_take` counts the decisions.
+
+**Coverage:** `input_pacing.rs`, `input_state` and `crates/egui/tests/wheel_pacing.rs`.
 
 ### 15. `egui-wgpu` + software fallback: dual-source LCD text
 
@@ -337,7 +351,7 @@ feature, the ordinary pipeline remains selected.
 | File | Change | Why |
 | --- | --- | --- |
 | `crates/egui-wgpu/src/egui_lcd.wgsl` | **new** — dual-source fragment outputs, per-channel coverage blend, RGB/BGR swap, contrast curve, background-luminance (`subpixel_bg_luma`) calibrated blend inverse matching CPU `TextGamma` on both gamma (`Unorm`) and sRGB (`linear_framebuffer`) surfaces (with polarity-only fallback when `subpixel_bg_luma < 0`), no dithering on LCD coverage edges (covered-only dithering retained on the ordinary fallback branch), one-texel-per-pixel derivative/center test | A fixed-function GPU needs source color and per-channel source alpha separately; background-calibrated blend weights solve `target = (s^g * a + d^g * (1 - a))^(1/g)` against real non-black/non-white surfaces (Dark `#191919`/`#2b2b2b`, Light `#f3f3f3`) and convert cleanly to sRGB linear weights, matching CPU `TextGamma` within ~1–2 LSB without dithering sparkle |
-| `crates/egui-wgpu/src/renderer.rs` | second optional pipeline; `ONE / ONE_MINUS_SRC1`; managed-atlas sub-pixel state; pipeline selection only for `TextureId::default()` with non-white UVs; 48-byte order/contrast/gamma/background/inverse-background/grayscale-curve uniform (`Locals`), duplicated into a font-atlas bind group (`font_atlas = 1`, see #21); Naga validation and 250 ms-bounded Validation/Internal/OutOfMemory error scopes; an LCD atlas uploaded to a renderer that has no LCD pipeline is converted on the fly to mean-coverage premultiplied gray (`atlas_upload_needs_grayscale`, `lcd_texel_as_grayscale`, one `warn!` per renderer) | Keep non-font textures, all-white solid geometry, color glyphs and unsupported devices on the byte-identical ordinary path, never advertise a pipeline that failed validation, and degrade instead of corrupting: the pipeline is decided from a prediction the backend can still reject, and the ordinary premultiplied blend would draw the atlas's zero alpha as invisible text on a dark background and additive text on a light one |
+| `crates/egui-wgpu/src/renderer.rs`, `renderer/lcd_text.rs` (**new**) | second optional pipeline; `ONE / ONE_MINUS_SRC1`; managed-atlas sub-pixel state; pipeline selection only for `TextureId::default()` with non-white UVs; 48-byte order/contrast/gamma/background/inverse-background/grayscale-curve uniform (`Locals`), duplicated into a font-atlas bind group (`font_atlas = 1`, see #21); Naga validation and 250 ms-bounded Validation/Internal/OutOfMemory error scopes; an LCD atlas uploaded to a renderer that has no LCD pipeline is converted on the fly to mean-coverage premultiplied gray (`atlas_upload_needs_grayscale`, `lcd_texel_as_grayscale`, one `warn!` per renderer) | Keep non-font textures, all-white solid geometry, color glyphs and unsupported devices on the byte-identical ordinary path, never advertise a pipeline that failed validation, and degrade instead of corrupting: the pipeline is decided from a prediction the backend can still reject, and the ordinary premultiplied blend would draw the atlas's zero alpha as invisible text on a dark background and additive text on a light one |
 | `crates/egui-wgpu/src/setup.rs` | request `DUAL_SOURCE_BLENDING` as `adapter.features() & DUAL_SOURCE_BLENDING` | Request only what the selected adapter advertises; never make device creation fail for an unsupported adapter |
 | `crates/egui-wgpu/src/winit.rs` | publish the atlas's whole `TextOptions` (`Renderer::set_text_options`) to the renderer each frame; expose whether the LCD pipeline exists | The renderer needs the atlas order, gamma, weight, and expected theme background luminance without guessing from draw colors |
 | `crates/egui_software/src/{gamma.rs,raster.rs,texture.rs,text.rs,lib.rs}` | transformed glyph triangles convert LCD texels to mean grayscale before filtering and blend through `TextGamma`; translucent direct blits apply enhanced contrast before opacity scaling (`blend_channel_alpha_fast`); direct blits choose LCD vs ordinary blending per texel | Rotated/scaled/italic software text must not smear color fringes while keeping the same perceptual weight as upright LCD text and `egui_lcd.wgsl`, translucent solid interiors must not be contrast-boosted, and mixed grayscale/color glyphs must keep their normal blend |
@@ -363,74 +377,42 @@ It fails if the opt-in variable or a non-CPU D3D12/Vulkan adapter with
 color-glyph coverage is not practical; synthetic premultiplied color texels are covered in
 software and policy tests.
 
-### 16. `egui-wgpu` + `eframe`: reveal before the pipelines exist, release the GPU while hidden
-
-The window appears as soon as one cleared frame is on screen, and the renderer follows viewport
-visibility instead of keeping a dormant device and swapchain alive in the tray.
+### 16. `egui-wgpu` + `eframe`: show the window before the pipelines exist, free the GPU while hidden
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/eframe/src/native/wgpu_integration.rs` | Reveals the window through `EpiIntegration::post_rendering` after one cleared primer frame — `Painter::present_clear`, called with `App::clear_color(..)` as its argument and reporting whether a frame really reached the screen, so a zero-sized, occluded, outdated or lost surface presents nothing, keeps the primer owed and leaves the reveal to the painted frame — instead of after the first full paint, gated on `integration.is_first_frame`, the last first-frame `Visible` command and `Painter::needs_primer(egui::ViewportId::ROOT)` - so the primer runs once, before the first reveal, and a restore of an already-visible window paints the real ui in its own frame. Tracks explicit app visibility, does not call `set_window()` for hidden viewports unless something asked to paint them anyway (`ViewportCommand::Screenshot`, `RequestPaintWhileHidden`), which never reveals a window the app hid, clears the `Frame` render-state clone, calls `Painter::pause()` on the first hidden frame and `Painter::suspend()` only from a frame that still finds the window hidden past the grace. Keeps logic-only ticks and visible-descendant rendering. | A hidden surface must not keep a device/swapchain merely because eframe still owns its viewport - but a hide is usually a short detour (minimize, tray toggle, another window on top) and the restore is what the user waits for, so dropping the device and the pipelines there replayed the whole init on the frame after the un-minimize: the D3D12 window arrived after the CPU one. The cleared frame costs exactly one present and removes the white-or-empty window that used to stand in for the pipelines still being compiled. |
-| `crates/eframe/src/native/winit_integration.rs` | `HIDDEN_RESIDENCY_GRACE` (10 s), `ResidencyAction`, the pure `residency_action` policy and `ResidencyTimer`, which remembers when the window stopped painting, whether the pause is in effect and whether the release already happened. | The decision is a table, not a timer or a sleep: the caller owns the clock and arms the remaining grace as one repaint through `Context::request_repaint_after_for`, and `Painter::suspend()` is a no-op after the first release while every hidden frame keeps resolving to `Suspend`, so the timer also says when a release is a transition worth logging. |
-| `crates/eframe/src/native/epi_integration.rs` | `note_event_loop_start`, and one `log::info!` in `post_rendering` with the latency from the event loop's creation to the first reveal. `post_rendering` runs twice in a reveal frame only when the primer actually presented: that call consumes `is_first_frame`, so the second is the no-op. A launch that starts hidden (a start-in-tray launch sends `Visible(false)`) consumes `is_first_frame` without revealing or logging, exactly as upstream did, so the tray reveal is not dated. | One line per reveal, not per launch, is what makes the CPU and D3D12 paths comparable on the machine instead of by impression, and startup-relevant milestones belong in the log. |
-| `crates/egui-wgpu/src/winit.rs` | `Painter::suspend()` drops surfaces, depth/MSAA/capture state, managed textures and `RenderState`; `set_window(viewport_id, None)` is per viewport and drops only that viewport's surface, depth/MSAA views and primer entry (`drop_surface`), never the other windows' surfaces; CPU `TextureSnapshots` compose full/partial image updates for user textures and record only sampler options for `TextureId::default()`, replaying the live font atlas from `Context::fonts` on recreation. `suspend()` keeps the selected `wgpu::Adapter` (`retained_adapter`, `WgpuSetup::CreateNew` only) and the next `add_surface` re-opens it through `RenderState::create_on_adapter` (`lib.rs`, which also factors the shared tail into `RenderState::assemble`), skipping `enumerate_adapters`; an adapter that cannot present to the surface or open a device falls back to the full path, and `destroy()` drops it. Each re-create logs `wgpu device re-created in <n> ms from the <source>`. `max_texture_side` remains cached; the sub-pixel capability answer is cleared with the device it describes (`EnsuredRenderer::forget`) and recomputed by the next paint's `ensure_renderer`. `destroy()` uses the same path. Suspending also ends the thread that waits for screenshots, because it holds the device, and `released_sizes` lets a minimized window, which has no size on Windows, still be screenshotted. | egui sends user texture bytes once and keeps metadata only, so dropping a renderer without replay loses icons; meanwhile the font atlas already lives in `FontsImpl`, so skipping a second CPU pixel copy avoids duplicating multi-megabyte atlas RAM. |
-| `crates/eframe/src/web/web_painter_wgpu.rs`, `crates/egui_kittest/src/wgpu.rs`, `crates/egui_demo_app/src/apps/custom3d_wgpu.rs` | use `RenderState::renderer()`, which returns `None` until the pipelines exist | API change of `RenderState`: the field became a method |
-| `crates/egui-wgpu/src/setup.rs` | Requests `MemoryHints::MemoryUsage`, caps native non-sampler bindings at 8,192, and requires the 8,192px texture-dimension target clamped to the adapter's own `max_texture_dimension_1d`/`max_texture_dimension_2d` (`min(8,192, adapter)`), over a GL-safe downlevel base on the `Gl` backend. | wgpu's performance hints start with 128/64 MiB device/host blocks and D3D12 eagerly sizes its visible descriptor heap from a one-million-binding default. wgpu validates `required_limits` against the adapter and rejects a larger request outright, so a 1D request left at a flat 8,192, while 2D was already clamped, asked a driver capping at 2,048 for more than it has and left the GUI with no device; both dimensions now request `min(8,192, adapter)`, which keeps the 8K target wherever the adapter offers it, and the clamped value is what bounds the font atlas. |
-| `crates/egui-wgpu/src/renderer.rs` | Shrinks vertex/index buffers only after 120 mostly-underused updates (including empty/callback-only frames), to twice the live requirement with an initial-capacity floor. | Large history cards should not pin an oversized buffer for the rest of the session. |
+| `crates/egui-wgpu/src/renderer.rs` | `Renderer` compiles its pipelines with the first `update_buffers`, or with the first upload of a sub-pixel atlas (`ensure_pipelines`) | Compiling took 330 ms for the first start on one PC, and 60 ms later. |
+| `crates/egui-wgpu/src/winit.rs` | `present_clear` presents one frame of the background colour. `pause` drops the surfaces. `suspend` drops the device too, and keeps only the adapter for `reopen_device` | On D3D12, listing the adapters opens a device on each of them and takes most of the time. |
+| `crates/egui-wgpu/src/texture_snapshots.rs` | **new**: copies of the user textures, and the options of the font atlas | egui sends a texture only once, but a new device needs all of them again. The atlas is taken from the `Context`. |
+| `crates/egui-wgpu/src/lib.rs` | `RenderState::create` does not list the adapters for `WgpuSetup::Existing` | used for reopening, see above |
+| `crates/eframe/src/native/wgpu_integration.rs` | shows the window with `present_clear`, tracks the visibility the app asked for, and pauses and suspends the painter. A hidden window gets no surface, unless a screenshot needs one | |
+| `crates/eframe/src/native/winit_integration.rs` | `ResidencyTimer`: pause with the first hidden frame, suspend after 10 seconds (`HIDDEN_RESIDENCY_GRACE`) | Hiding is often short, and a new device makes restoring slow. |
 
-**Coverage:** hardware-free tests cover root visibility/descendant decisions, the
-minimized/occluded fold that feeds the residency decision, first-frame command precedence, the
-residency decision table, the grace bookkeeping (a pause on the first hidden frame, nothing more
-inside the grace, one release past it, a fresh grace after a restore) and the rule that only the
-release transition is logged, partial/full texture snapshot composition, texture free, allocation
-policy, the device-limit request (both texture dimensions clamped to the adapter and held at the
-8K target where it offers one, over the GL-safe base, plus the non-sampler binding cap and the
-`MemoryUsage` memory hint), the suspend teardown helper (the render state and the capability
-answer measured on it go together, so the next `ensure_renderer` answers for the device that
-replaces it), and buffer-shrink hysteresis. That teardown test pins the helper alone:
-`Painter::suspend`'s single call to it needs a device, so the call site is covered by reading,
-not by that test. No unit test can present a frame or compile a pipeline, so the primer, the
-pause and the reveal latency are verified on the machine:
-`TASKMAN_RENDERER=cpu` against `TASKMAN_RENDERER=d3d12` with the
-`Revealing the window <n> ms after the event loop started` line. The release gate exercises the
-renderer under the platform backend; the GPU-memory probe is the live end-to-end measurement of
-the release itself. (`TASKMAN_*` variables in this file belong to TaskMan.)
+The API of `RenderState` and `Renderer` is the same as in upstream, so the web painter and apps with
+paint callbacks need no changes. An app that keeps a clone of the `RenderState` keeps the device
+alive, though.
 
-**Scope:** TaskMan uses the root viewport and no WGPU paint callbacks. Retained custom
-`RenderState` clones, `WgpuSetup::Existing`, hidden immediate-viewport callbacks, hard
-device-loss recovery and adapter-capability drift remain generic eframe residuals documented in
-`llm-wiki/known-debt.md`. The reveal here is the *renderer's* readiness signal, not a platform
-claim: a host may cloak the window further, as TaskMan's present gate does, and
-then this primer frame is the first frame that gate can see. `HIDDEN_RESIDENCY_GRACE`,
-`ResidencyAction`, `ResidencyTimer` and `note_event_loop_start` sit in the ungated
-`winit_integration`/`epi_integration` modules and are therefore `dead_code` in a build with `wgpu`
-switched off; no gate builds that shape with `-D warnings`, and consumers get
-`eframe` with `--cap-lints allow` as a git dependency.
+The window is only shown after a frame really reached the screen: `present_clear` returns whether
+it did, and otherwise the first real frame shows it.
 
-### 17. `egui`: the wheel smoothing burst
+**Coverage:** visibility, first reveal, residency and the texture copies have unit tests. Showing,
+hiding and restoring needs a window and a GPU. Checked by hand on 2026-12-22 with D3D12: after 2.5
+and after 12 seconds in the background, screenshots are equal to the first one, with a user texture,
+a partial update of it and sub-pixel text. The log has one line for each new device
+(`Created the wgpu device in …`) and for the pipelines (`Compiled the egui pipelines in …`).
 
-A single wheel notch used to decay asymptotically: upstream's
-`exponential_smooth_factor(0.90, 0.1, dt)` delivered 90 % of a 40 px notch in 0.1 s and then
-trickled the remaining 3–4 px out for another 0.1–0.2 s in ever-smaller discrete steps, ended by
-a `< 1.0` px lump flush. Because the operator was charged the *predicted* frame time on every
-duration-scheduled frame, a frame that really arrived late decayed too little and stretched that
-trickle in wall-clock time — which is the "delayed mini-scroll after the real scrolling" the
-report describes. The last sliver then surfaced on an unrelated later frame, because the
-follow-up chain stopped asking for frames at 0.2 px of residual.
+### 17. `egui`: a notch of the wheel ends cleanly
+
+Upstream delivers 90 % of a notch within 0.1 s and the rest in ever smaller steps. When a frame
+comes late, those look like a second, delayed scroll.
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/egui/src/input_state/wheel_state.rs` | `WheelState` keeps a burst budget (`burst_start`, `burst_frames`). The decay reaches `WHEEL_BURST_REACH = 0.999` inside `WHEEL_BURST_DECAY_SECONDS = 0.1`, and a burst is ended by the clock budget (`elapsed + dt >= 0.1`) or by the `WHEEL_BURST_MAX_FRAMES = 64` failsafe — both land the whole remainder, the budget pass landing `(1 - reach)^(1 - dt/decay)` of the impulse. A residual at or below `WHEEL_BURST_TAIL_EPSILON = 0.2` pt lands early, so no sliver is left for a later frame. `End`/`Cancel` clear the budget, and a zero-delta report does not restart it; a NaN `dt` never reaches the step. | The upstream filter has no end: its tail is asymptotic, its last step is a lump, and its wall-clock length depends on frame timing. A notch should be over when it looks over: every step smaller than the one before it up to a final landing of at most one `WHEEL_BURST_TAIL_EPSILON` above the curve, and nothing pending afterwards. |
-| `crates/egui/src/input_state/mod.rs` | A burst that is already running is charged the measured `unstable_dt` instead of `stable_dt`/`predicted_dt` (clamped to `[WHEEL_SMOOTHING_DT_MIN, WHEEL_SMOOTHING_DT_MAX]`, falling back to the nominal cadence when implausible). The pass that *starts* a burst is charged the nominal cadence, because its `unstable_dt` measured the time before the notch arrived. `wants_repaint_after` keeps requesting display-cadence follow-up frames while any residual exceeds `WHEEL_SMOOTHING_RESIDUAL_PX = 0.01` px instead of 0.2 px. | Cheap follow-up frames mean `stable_dt` is the nominal cadence there, so a late frame under-reported elapsed time and stretched the decay; and stopping at 0.2 px deferred the last sliver to some unrelated frame, which read as a lone late mini-scroll. |
+| `crates/egui/src/input_state/wheel_state.rs` | 99.9 % within 0.1 s after the last wheel event, then the rest at once. A rest of 0.2 points or less is delivered immediately | A notch is over when it looks like it. |
+| `crates/egui/src/input_state/mod.rs` | `wheel_smoothing_dt`: the smoothing uses the measured time instead of the predicted one, except in the first frame of a notch | The frames are requested with a delay, so `stable_dt` hides that they came late. |
 
-**Coverage:** `wheel_state`'s tests pin that one notch lands in full (within 0.01 px) with
-monotonically non-increasing steps, that the frame cap really terminates a starved loop, that
-60/120/240 Hz all land inside the clock budget, that a 400 px impulse is still spread over
-several passes, that a converged burst delivers nothing on later passes, and that zoom keeps its
-own residual. `input_state`'s tests pin the measured-dt path (a 50 ms pass lands more than a 5 ms
-pass), the plausibility clamp, that a residual between the new epsilon and the old 0.2 px still
-gets its frame, and that the follow-up chain terminates. The tests are deterministic and do not
-sleep.
+**Coverage:** `wheel_state::smoothing_tests` for several refresh rates, late frames, and
+`crates/egui/tests/wheel_pacing.rs`.
 
 ### 18. `eframe`: frame-clock the CPU renderer on Wayland
 
@@ -577,7 +559,7 @@ Things that are safe today but would silently break the sub-pixel path:
   consumes that mesh directly; it is the reason our glyph geometry is provably identical to
   the GPU backends rather than a reimplementation.
 - **Hidden GPU suspension.** Do not drop `RenderState` without clearing
-  `EpiIntegration::frame.wgpu_render_state` and preserving the managed-texture CPU snapshots.
+  `EpiIntegration::frame.wgpu_render_state` and preserving the copies in `TextureSnapshots`.
   Dropping it without replay loses glyph/icon textures; leaving any render-state clone keeps
   the device and VRAM resident.
 - **First-frame reveal.** A final root `Visible(false)` must reach

@@ -1,5 +1,20 @@
 # Recent Log
 
+## 2026-12-22 - smaller patches (0.38.1-clearcpu.2)
+
+- Looked at every patch: is it still needed, and is there less to carry for the same result? None could
+  be dropped without losing something that TaskMan uses, except for the GPU memory patch.
+- Lines added to upstream's own files: 8,446 before, 3,539 now. All code with new files: 18,977 before,
+  15,900 now.
+- `Renderer` compiles late by itself. That made the shared `OnceLock`, the bookkeeping around it and the
+  changes to the web painter, the demo and `egui_kittest` unnecessary.
+- The wheel had its own event buffer, a separate zoom delta and a frame cap. None of them was needed.
+  Old and new version gave the same scrolling and the same repaint delays in 72,000 frames of random
+  wheel and touchpad input, with late frames and all refresh rates from 60 to 240 Hz.
+- Rejected: removing the early reveal. It hides 60 ms of compiling in normal starts and 330 ms in the
+  first one.
+- Also checked: GPU suite with D3D12 and Vulkan, and a window with D3D12 that was hidden and restored.
+
 ## 2026-12-22 - rebase onto upstream main (74e4dac7a, after 0.38.1)
 
 - Dropped, because upstream has an equivalent now: the Menu key (`Key::Menu`), waiting instead of

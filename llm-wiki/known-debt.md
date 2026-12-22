@@ -17,5 +17,6 @@ Last verified: 2026-12-22
   2026-12-22. AMD, Intel and native Linux Vulkan drivers have not been measured.
 - **macOS is not tested.** The software renderer has been type-checked there, but not
   run.
-- **Generic eframe cases not covered by the hidden-window work (#16):** retained `RenderState`
-  clones, `WgpuSetup::Existing`, hidden immediate viewports and hard device loss.
+- **Generic eframe cases not covered by the hidden-window work (#16):** an app that keeps a clone of
+  `RenderState` keeps the device, and so does `WgpuSetup::Existing`. Hidden immediate viewports and
+  hard device loss are not handled either.

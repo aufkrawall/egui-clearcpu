@@ -122,8 +122,8 @@ does not match the CPU there. `Unorm` targets do.
 
 ## wgpu start-up and hiding
 
-- `Painter::set_window` creates only the device and the surface. eframe presents one cleared frame,
-  reveals the window with it and compiles the pipelines afterwards.
+- `Renderer` compiles its pipelines when it first needs them. So eframe can present one cleared frame
+  and show the window with it before.
 - The first hidden frame drops the surfaces (`pause`). After 10 seconds the device goes too
   (`suspend`). Only the chosen adapter is kept, because listing adapters is most of the cost of
   creating a device on D3D12.
