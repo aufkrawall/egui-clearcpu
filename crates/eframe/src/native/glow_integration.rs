@@ -43,7 +43,10 @@ use super::{
 use crate::epaint::textures::TexturesDelta;
 use crate::{
     App, AppCreator, CreationContext, NativeOptions, Result, Storage,
-    native::{epi_integration::EpiIntegration, winit_integration::sleep_if_invisible_or_minimized},
+    native::{
+        epi_integration::EpiIntegration,
+        winit_integration::{is_invisible_or_minimized, sleep_if_invisible_or_minimized},
+    },
 };
 
 // ----------------------------------------------------------------------------
@@ -671,7 +674,7 @@ impl GlowWinitRunning<'_> {
             }
         }
 
-        let (raw_input, viewport_ui_cb, is_visible, show_ui) = {
+        let (raw_input, viewport_ui_cb, is_visible, was_hidden, show_ui) = {
             let mut glutin = self.glutin.borrow_mut();
             let egui_ctx = glutin.egui_ctx.clone();
             let Some(viewport) = glutin.viewports.get_mut(&viewport_id) else {
@@ -684,11 +687,13 @@ impl GlowWinitRunning<'_> {
 
             // A hidden window is not painted, since nothing would be shown — unless someone
             // wants the pixels anyway, e.g. to screenshot an app that is in the background:
-            let is_visible = viewport.info.visible().unwrap_or(true)
+            let is_visible = (viewport.info.visible().unwrap_or(true)
+                && (self.integration.is_first_frame || window.is_visible() != Some(false)))
                 || viewport
                     .actions_requested
                     .iter()
                     .any(egui_winit::ActionRequested::wants_paint);
+            let was_hidden = is_invisible_or_minimized(window);
 
             let Some(egui_winit) = viewport.egui_winit.as_mut() else {
                 return Ok(EventResult::Wait);
@@ -709,7 +714,7 @@ impl GlowWinitRunning<'_> {
                 .map(|(id, viewport)| (*id, viewport.info.clone()))
                 .collect();
 
-            (raw_input, viewport_ui_cb, is_visible, show_ui)
+            (raw_input, viewport_ui_cb, is_visible, was_hidden, show_ui)
         };
 
         if !show_ui {
@@ -746,16 +751,21 @@ impl GlowWinitRunning<'_> {
                 }
             }
 
-            sleep_if_invisible_or_minimized(
-                self.glutin
-                    .borrow()
+            // CLEARCPU: paint right away if the app logic just showed the window again.
+            let became_visible = {
+                let glutin = self.glutin.borrow();
+                let window = glutin
                     .viewports
                     .get(&viewport_id)
-                    .and_then(|viewport| viewport.window.as_deref()),
-            );
+                    .and_then(|viewport| viewport.window.as_deref());
+                sleep_if_invisible_or_minimized(window);
+                was_hidden && window.is_some_and(|window| !is_invisible_or_minimized(window))
+            };
 
             return Ok(if self.integration.should_close() {
                 EventResult::CloseRequested
+            } else if became_visible {
+                EventResult::RepaintNext(window_id)
             } else {
                 EventResult::Wait
             });
@@ -876,7 +886,17 @@ impl GlowWinitRunning<'_> {
 
         egui_winit.handle_platform_output_with_event_loop(&window, event_loop, platform_output);
 
-        if is_visible {
+        let reveal_first_frame = !viewport_output
+            .get(&ViewportId::ROOT)
+            .is_some_and(|output| {
+                output.commands.iter().rev().find_map(|cmd| match cmd {
+                    egui::ViewportCommand::Visible(v) => Some(*v),
+                    _ => None,
+                }) == Some(false)
+            });
+        // CLEARCPU: do not swap/present on the first frame if the app
+        // explicitly asked to stay hidden, e.g. for a start in the tray.
+        if is_visible && (!integration.is_first_frame || reveal_first_frame) {
             let clipped_primitives = integration.egui_ctx.tessellate(shapes, pixels_per_point);
 
             {
@@ -948,7 +968,7 @@ impl GlowWinitRunning<'_> {
                     }
                 }
 
-                integration.post_rendering(&window);
+                integration.post_rendering(&window, true);
             }
 
             {
@@ -977,6 +997,9 @@ impl GlowWinitRunning<'_> {
             {
                 save_screenshot_and_exit(&path, &painter, screen_size_in_pixels);
             }
+        } else if !reveal_first_frame {
+            // The app stays hidden until it asks to be shown.
+            integration.is_first_frame = false;
         }
 
         glutin.handle_viewport_output(event_loop, &integration.egui_ctx, &viewport_output);
