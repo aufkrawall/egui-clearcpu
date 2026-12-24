@@ -3,7 +3,7 @@
 Changes of this fork relative to upstream egui. Upstream's own changes are in
 [CHANGELOG.md](CHANGELOG.md). Tags are named `<egui release>-clearcpu.<n>`.
 
-## Unreleased
+## 0.38.1-clearcpu.4 - 2026-12-24
 
 ### New
 

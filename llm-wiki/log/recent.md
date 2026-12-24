@@ -1,6 +1,6 @@
 # Recent Log
 
-## 2026-12-24 - faster shaders, preparing a hidden window
+## 2026-12-24 - faster shaders, preparing a hidden window (0.38.1-clearcpu.4)
 
 - Time to show a window after 10 s in the background (D3D12): device 44 to 90 ms, pipelines 120 to
   180 ms, the rest 10 ms (FORK.md #16). FXC spent half of the pipeline time on the manual texture
@@ -19,7 +19,7 @@
 - Looked at and left alone: painting only what moved during a resize. The panel backgrounds hash with
   their full size and the text with its clip rect, so nearly every tile changes; hashing per tile
   would be needed first.
-- Open: resizing and restoring were not checked in a window yet.
+- Resizing, hiding and restoring were checked by hand in TaskMan on Windows.
 
 ## 2026-12-22 - wgpu 31 (0.38.1-clearcpu.3)
 
