@@ -561,6 +561,23 @@ fn tint_shape_towards(shape: &mut Shape, target: Color32) {
 }
 
 fn multiply_opacity(shape: &mut Shape, opacity: f32) {
+    // CLEARCPU (#24): fading the vertices of a text copies its whole galley, which is usually
+    // shared with the galley cache, on every frame. The renderers fade it just as well.
+    match shape {
+        Shape::Vec(shapes) => {
+            for shape in shapes {
+                multiply_opacity(shape, opacity);
+            }
+            return;
+        }
+        Shape::Text(text) => {
+            text.opacity_factor *= opacity;
+            // The opacity of a text does not cover its extra underline.
+            text.underline.color = text.underline.color.gamma_multiply(opacity);
+            return;
+        }
+        _ => {}
+    }
     epaint::shape_transform::adjust_colors(shape, move |color| {
         if *color != Color32::PLACEHOLDER {
             *color = color.gamma_multiply(opacity);

@@ -1,10 +1,11 @@
 # Recent Log
 
-## 2026-12-24 - faster resizing, less memory while hidden
+## 2026-12-24 - faster resizing, less memory while hidden, cheaper faded text
 
 - CPU renderer on Windows: one DIB for several steps of a resize, and none 10 s after hiding (FORK.md
   #13, #16). Measured on a Ryzen 7 5700X with a 2241 x 1680 buffer: new buffer, first fill and free
   1.83 ms, refill 0.32 ms.
+- Text is faded by its opacity factor (#24). Before, disabled texts were new galleys on every frame.
 - Looked at and left alone: painting only what moved during a resize. The panel backgrounds hash with
   their full size and the text with its clip rect, so nearly every tile changes; hashing per tile
   would be needed first.

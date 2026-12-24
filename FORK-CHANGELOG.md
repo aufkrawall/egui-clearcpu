@@ -11,6 +11,9 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
   next. In a 2240 x 1680 window that saves about 1.5 ms per step.
 - **CPU renderer, hidden windows on Windows:** the frame buffer is released 10 seconds after the window
   was hidden or minimized, as on Linux: 15 MB for a window of that size.
+- **Disabled and faded text:** fading a text no longer copies its layout on every frame. The CPU
+  renderer also stops repainting such text while it does not change, for example the disabled entries
+  of an open menu.
 
 ## 0.38.1-clearcpu.3 - 2026-12-22
 

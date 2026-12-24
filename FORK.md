@@ -514,6 +514,18 @@ the swapchain path need a display server and have no automated test.
 | --- | --- | --- |
 | `crates/epaint/src/textures.rs` | `Drop` skips its `debug_assert!` while `std::thread::panicking()` | A failed UI-test assertion unwinds through a `FullOutput` whose `textures_delta` was not cleared yet; the drop assert then double-panicked into a SIGABRT that killed the whole `tm-app` test binary and hid the failure count (aufkrawall/taskman#7). ~90 `out.textures_delta.clear()` call sites in TaskMan's tests make the test-side direction ("clear before asserting") impractical, so the guard lives here. Std-only and behavior-preserving on normal paths, so this stays plausibly upstreamable. |
 
+### 24. `egui`: fade text without copying its galley
+
+| File | Change | Why |
+| --- | --- | --- |
+| `crates/egui/src/painter.rs` | `multiply_opacity` sets `TextShape::opacity_factor` for texts, and scales their extra underline, instead of rewriting the vertices | The galley is shared with the galley cache, so rewriting it meant copying the whole layout of every disabled or faded text on every frame. The copy also has a new address each time, and the damage tracker (#12) takes that for a change. |
+
+The colors are the same: the tessellator and the CPU painter multiply with the same function, after
+they resolved the fallback and override colors.
+
+**Coverage:** `crates/egui_software/tests/faded_text.rs` compares the tessellated vertices with the
+old way, and checks that a static frame with faded text repaints nothing.
+
 ## Rebase runbook
 
 ```
