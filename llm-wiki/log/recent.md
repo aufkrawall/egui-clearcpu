@@ -1,6 +1,6 @@
 # Recent Log
 
-## 2026-12-24 - text matches DirectWrite
+## 2026-12-24 - text matches DirectWrite (0.38.1-clearcpu.5)
 
 - The old blend was fitted by eye, and the GPU needed an announced background for it. Microsoft has
   published the real formula in Windows Terminal. It replaces both the LCD blend and the grayscale
