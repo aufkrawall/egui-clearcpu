@@ -181,3 +181,29 @@ fn a_buffer_older_than_the_record_is_painted_in_full() {
     let stats = painter.paint_shapes_damaged_aged(&mut target, &ctx(), frame(2), BG, false, 0);
     assert_eq!(stats.dirty_tiles, stats.total_tiles);
 }
+
+/// A buffer may be larger than the window: eframe keeps one across the steps of a resize.
+#[test]
+fn a_larger_buffer_shows_the_same_frames_and_keeps_its_padding() {
+    const STRIDE: u32 = W + 37;
+    const PADDING: u32 = 0x00AB_CDEF;
+    let mut painter = painter();
+    let mut buf = vec![PADDING; (STRIDE * (H + 9)) as usize];
+    for k in 0..6 {
+        let mut target = Target::with_stride(&mut buf, W, H, STRIDE).expect("target");
+        painter.paint_shapes_damaged(&mut target, &ctx(), frame(k), BG, k == 0);
+        let expected = reference(k);
+        for (y, row) in buf.chunks(STRIDE as usize).enumerate() {
+            let (inside, outside) = row.split_at(if y < H as usize { W as usize } else { 0 });
+            assert!(
+                outside.iter().all(|&px| px == PADDING),
+                "frame {k}, row {y}"
+            );
+            let start = y * W as usize;
+            assert!(
+                inside == &expected[start.min(expected.len())..][..inside.len()],
+                "frame {k}, row {y}"
+            );
+        }
+    }
+}

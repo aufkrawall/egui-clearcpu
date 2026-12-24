@@ -5,6 +5,13 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 
 ## Unreleased
 
+### Improved
+
+- **CPU renderer, resizing on Windows:** the frame buffer is kept from one step of a resize to the
+  next. In a 2240 x 1680 window that saves about 1.5 ms per step.
+- **CPU renderer, hidden windows on Windows:** the frame buffer is released 10 seconds after the window
+  was hidden or minimized, as on Linux: 15 MB for a window of that size.
+
 ## 0.38.1-clearcpu.3 - 2026-12-22
 
 ### Changed

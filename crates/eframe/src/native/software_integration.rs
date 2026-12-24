@@ -164,6 +164,33 @@ fn should_force_full_paint(
     !has_presented_once || !presented_while_visible || buffer_age == 0
 }
 
+/// The size to allocate for a frame buffer that must hold `needed`, or `None` to keep the
+/// one of size `allocated`.
+///
+/// A live resize changes the size on every frame. Allocating for each one costs more than
+/// it seems: the system hands out zeroed pages one fault at a time, several thousand of
+/// them for a large window. So a step of a drag takes a little more than it needs and the
+/// steps after it paint into that. Everything else (opening, maximizing, snapping) gets
+/// exactly its size, and an allocation much larger than the window is given back.
+#[cfg_attr(not(any(target_os = "windows", test)), expect(dead_code))]
+fn buffer_allocation(allocated: Option<(u32, u32)>, needed: (u32, u32)) -> Option<(u32, u32)> {
+    let Some(allocated) = allocated else {
+        return Some(needed);
+    };
+    let pixels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    let fits = needed.0 <= allocated.0 && needed.1 <= allocated.1;
+    // The headroom below adds an eighth, so a fresh allocation always passes this.
+    if fits && pixels(allocated) <= pixels(needed) + pixels(needed) / 5 {
+        return None;
+    }
+    let is_drag_step = |old: u32, new: u32| old.abs_diff(new) <= old.max(new) / 8;
+    if !fits && is_drag_step(allocated.0, needed.0) && is_drag_step(allocated.1, needed.1) {
+        let with_headroom = |len: u32| len.saturating_add(len / 16);
+        return Some((with_headroom(needed.0), with_headroom(needed.1)));
+    }
+    Some(needed)
+}
+
 /// Clamp `rect` to `[0..width, 0..height]`, returning `None` when the intersection is empty.
 fn clamp_pixel_rect(
     rect: egui_software::PixelRect,
@@ -283,6 +310,9 @@ mod platform_surface {
         bitmap: Gdi::HBITMAP,
         old_obj: Gdi::HGDIOBJ,
         pixels: NonNull<u32>,
+        /// The size of the bitmap. Its rows are `allocated.0` pixels apart.
+        allocated: (u32, u32),
+        /// The part in use, in the top left corner: the size of the window.
         width: u32,
         height: u32,
         len: usize,
@@ -402,11 +432,42 @@ mod platform_surface {
                 bitmap,
                 old_obj,
                 pixels,
+                allocated: (w_u32, h_u32),
                 width: w_u32,
                 height: h_u32,
                 len,
                 presented: false,
             })
+        }
+
+        /// Make `slot` hold a buffer for a window of this size. After a change of size its
+        /// contents count as undefined. On an error the slot keeps what it had.
+        fn fit(
+            slot: &mut Option<Self>,
+            width: NonZeroU32,
+            height: NonZeroU32,
+        ) -> Result<(), String> {
+            let needed = (width.get(), height.get());
+            if slot.as_ref().is_some_and(|b| (b.width, b.height) == needed) {
+                return Ok(());
+            }
+            let allocated = slot.as_ref().map(|b| b.allocated);
+            if let Some((w, h)) = super::buffer_allocation(allocated, needed) {
+                let roomy = NonZeroU32::new(w)
+                    .zip(NonZeroU32::new(h))
+                    .filter(|&size| size != (width, height))
+                    // If there is no room for the headroom, the frame itself may still fit.
+                    .and_then(|(w, h)| Self::new(w, h).ok());
+                *slot = Some(match roomy {
+                    Some(buffer) => buffer,
+                    None => Self::new(width, height)?,
+                });
+            }
+            if let Some(buffer) = slot {
+                (buffer.width, buffer.height) = needed;
+                buffer.presented = false;
+            }
+            Ok(())
         }
 
         pub(super) fn age(&self) -> u8 {
@@ -430,6 +491,11 @@ mod platform_surface {
     impl FrameBuffer<'_> {
         pub(super) fn age(&self) -> u8 {
             self.buffer.age()
+        }
+
+        /// The distance between two rows, in pixels.
+        pub(super) fn stride(&self) -> u32 {
+            self.buffer.allocated.0
         }
 
         pub(super) fn pixels_mut(&mut self) -> &mut [u32] {
@@ -484,16 +550,7 @@ mod platform_surface {
             width: NonZeroU32,
             height: NonZeroU32,
         ) -> Result<(), String> {
-            if self
-                .buffer
-                .as_ref()
-                .is_some_and(|b| b.width == width.get() && b.height == height.get())
-            {
-                self.size = (width.get(), height.get());
-                return Ok(());
-            }
-            let new_buffer = Win32Buffer::new(width, height)?;
-            self.buffer = Some(new_buffer);
+            Win32Buffer::fit(&mut self.buffer, width, height)?;
             self.size = (width.get(), height.get());
             Ok(())
         }
@@ -613,6 +670,74 @@ mod platform_surface {
             Ok(())
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// GDI and the painter must agree on where a pixel is, also in a buffer that is
+        /// larger than the window.
+        #[test]
+        fn a_resized_buffer_is_laid_out_the_way_gdi_reads_it() {
+            let size = |w: u32, h: u32| {
+                (
+                    NonZeroU32::new(w).expect("not zero"),
+                    NonZeroU32::new(h).expect("not zero"),
+                )
+            };
+            let mut slot = None;
+            let mut kept = 0;
+            for (width, height) in [
+                (300, 200),
+                (310, 205),
+                (315, 209),
+                (320, 210),
+                (312, 208),
+                (900, 700),
+                (120, 90),
+            ] {
+                let before = slot.as_ref().map(|b: &Win32Buffer| b.bitmap);
+                let (w, h) = size(width, height);
+                Win32Buffer::fit(&mut slot, w, h).expect("GDI gives us a small bitmap");
+                let buffer = slot.as_mut().expect("just made");
+                kept += usize::from(before == Some(buffer.bitmap));
+                assert_eq!(
+                    buffer.age(),
+                    0,
+                    "contents of another size must be repainted"
+                );
+
+                let mut frame = FrameBuffer { buffer };
+                let stride = frame.stride();
+                let mut target =
+                    egui_software::Target::with_stride(frame.pixels_mut(), width, height, stride)
+                        .expect("the buffer holds the frame");
+                target.fill_rect(target.bounds(), 0);
+                let last = egui_software::PixelRect {
+                    min_x: width as i32 - 1,
+                    min_y: height as i32 - 1,
+                    max_x: width as i32,
+                    max_y: height as i32,
+                };
+                target.fill_rect(last, 0x0011_2233);
+                // SAFETY: the DC is alive and the coordinates are inside its bitmap.
+                let (corner, above) = unsafe {
+                    Gdi::GdiFlush();
+                    (
+                        Gdi::GetPixel(buffer.dc, last.min_x, last.min_y),
+                        Gdi::GetPixel(buffer.dc, last.min_x, last.min_y - 1),
+                    )
+                };
+                assert_eq!((corner, above), (0x0033_2211, 0), "at {width}x{height}");
+
+                // The same size again keeps the frame.
+                buffer.presented = true;
+                Win32Buffer::fit(&mut slot, w, h).expect("nothing to do");
+                assert_eq!(slot.as_ref().map(Win32Buffer::age), Some(1));
+            }
+            assert_eq!(kept, 3, "steps of a drag share a buffer");
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -642,6 +767,11 @@ mod platform_surface {
         /// the previous frame, at the size the pixels were painted at.
         pub(super) fn age(&self) -> u8 {
             self.buffer.age()
+        }
+
+        /// The distance between two rows, in pixels.
+        pub(super) fn stride(&self) -> u32 {
+            self.buffer.width().get()
         }
 
         pub(super) fn pixels_mut(&mut self) -> &mut [u32] {
@@ -769,7 +899,7 @@ struct SoftwareWinitRunning<'app> {
     /// together and behind an `Rc<RefCell<..>>` for the same reason glow keeps its
     /// painter that way: the repaint callback needs a weak handle.
     surface: Rc<RefCell<Option<SurfaceState>>>,
-    /// Tracks how long the window has been hidden so non-Windows SHM surfaces
+    /// Tracks how long the window has been hidden so its frame buffer
     /// can be released after `HIDDEN_RESIDENCY_GRACE`.
     residency: ResidencyTimer,
 
@@ -1015,19 +1145,15 @@ impl SoftwareWinitRunning<'_> {
         match action {
             ResidencyAction::Keep => {}
             ResidencyAction::Pause | ResidencyAction::KeepResident => {
-                if cfg!(not(target_os = "windows")) {
-                    self.integration
-                        .egui_ctx
-                        .request_repaint_after(self.residency.remaining_grace(now));
-                }
+                self.integration
+                    .egui_ctx
+                    .request_repaint_after(self.residency.remaining_grace(now));
             }
             ResidencyAction::Suspend => {
-                if cfg!(not(target_os = "windows")) {
-                    let dropped = self.surface.borrow_mut().take().is_some();
-                    self.presented_while_visible = false;
-                    if dropped || !was_suspended {
-                        log::debug!("Released the software surface after the grace");
-                    }
+                let dropped = self.surface.borrow_mut().take().is_some();
+                self.presented_while_visible = false;
+                if dropped || !was_suspended {
+                    log::debug!("Released the software surface after the grace");
                 }
             }
         }
@@ -1289,11 +1415,14 @@ impl SoftwareWinitRunning<'_> {
                                     buffer_age,
                                 );
                                 let paint_start = Instant::now();
-                                let damage = if let Some(mut target) = egui_software::Target::new(
-                                    buffer.pixels_mut(),
-                                    size.width,
-                                    size.height,
-                                ) {
+                                let stride = buffer.stride();
+                                let damage = if let Some(mut target) =
+                                    egui_software::Target::with_stride(
+                                        buffer.pixels_mut(),
+                                        size.width,
+                                        size.height,
+                                        stride,
+                                    ) {
                                     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
                                     let clear_color = egui::Color32::from_rgb(
                                         byte(clear[0]),
@@ -1715,7 +1844,10 @@ impl WinitApp for SoftwareWinitApp<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_frame_slot, rects_to_present, runs_logic_only, should_force_full_paint};
+    use super::{
+        buffer_allocation, next_frame_slot, rects_to_present, runs_logic_only,
+        should_force_full_paint,
+    };
     use core::time::Duration;
     use egui_software::PixelRect;
     use std::time::Instant;
@@ -1732,6 +1864,58 @@ mod tests {
         assert!(runs_logic_only(true, true, true, false));
         // A window on screen always runs its UI.
         assert!(!runs_logic_only(false, true, true, false));
+    }
+
+    #[test]
+    fn a_dragged_window_edge_rarely_allocates() {
+        let mut allocated = buffer_allocation(None, (1200, 800));
+        assert_eq!(
+            allocated,
+            Some((1200, 800)),
+            "opening takes exactly its size"
+        );
+        let mut allocations = 0;
+        for step in 1..=400 {
+            let needed = (1200 + 2 * step, 800 + step);
+            if let Some(new) = buffer_allocation(allocated, needed) {
+                allocated = Some(new);
+                allocations += 1;
+            }
+            let (w, h) = allocated.expect("allocated above");
+            assert!(w >= needed.0 && h >= needed.1);
+            assert!(u64::from(w) * u64::from(h) * 5 <= u64::from(needed.0 * needed.1) * 6);
+            assert_eq!(buffer_allocation(allocated, needed), None);
+        }
+        assert!(allocations <= 9, "{allocations} allocations for 400 steps");
+        // Shrinking gives the memory back now and then instead of at every step.
+        for step in (1..=400).rev() {
+            let needed = (1200 + 2 * step, 800 + step);
+            if let Some(new) = buffer_allocation(allocated, needed) {
+                allocated = Some(new);
+                allocations += 1;
+            }
+        }
+        assert!(allocations <= 18, "{allocations} allocations both ways");
+    }
+
+    #[test]
+    fn a_jump_in_size_allocates_exactly() {
+        // Maximize, restore, and a snap that is narrower but taller.
+        assert_eq!(
+            buffer_allocation(Some((1200, 800)), (2560, 1400)),
+            Some((2560, 1400))
+        );
+        assert_eq!(
+            buffer_allocation(Some((2560, 1400)), (1200, 800)),
+            Some((1200, 800))
+        );
+        assert_eq!(
+            buffer_allocation(Some((2000, 1000)), (1280, 1400)),
+            Some((1280, 1400))
+        );
+        // Tiny and huge sizes do not overflow.
+        assert_eq!(buffer_allocation(Some((1, 1)), (1, 1)), None);
+        assert!(buffer_allocation(Some((u32::MAX - 1, 1)), (u32::MAX, 1)).is_some());
     }
 
     #[test]

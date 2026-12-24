@@ -72,7 +72,8 @@ for each new entry.
 
 **Only the surface knows how old its buffer is.** An incremental repaint is correct only if the
 missing frames are repainted too. The age comes from softbuffer or from the DIB, never from a
-local "already presented" flag. Wayland alternates two buffers, so an age of 2 is normal there.
+local "already presented" flag. A DIB that is kept for another window size reports age 0. Wayland
+alternates two buffers, so an age of 2 is normal there.
 
 **Paint and present errors are not fatal.** They are logged, the surface counts as unpainted, and
 a retry follows after 50 ms. No synchronous repaint may be scheduled from inside `WM_PAINT`; it
