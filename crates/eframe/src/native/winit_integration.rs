@@ -160,6 +160,16 @@ impl ResidencyTimer {
         action
     }
 
+    /// Start the grace again, for a renderer that just got its device back while the window is
+    /// still hidden.
+    #[cfg(feature = "wgpu_no_default_features")]
+    pub fn restart(&mut self, now: Instant) {
+        *self = Self {
+            hidden_since: Some(now),
+            ..Self::default()
+        };
+    }
+
     /// Whether the release [`ResidencyAction::Suspend`] asks for already happened.
     ///
     /// A window that stays hidden past the grace keeps resolving to `Suspend` on every frame
@@ -445,5 +455,25 @@ mod tests {
         assert!(!timer.is_suspended());
         assert_eq!(timer.observe(after_grace, false), ResidencyAction::Pause);
         assert!(!timer.is_suspended());
+    }
+
+    #[cfg(feature = "wgpu_no_default_features")]
+    #[test]
+    fn a_prepared_hidden_window_gets_one_more_grace() {
+        let mut timer = ResidencyTimer::default();
+        let t0 = Instant::now();
+        timer.observe(t0, false);
+        let prepared = t0 + HIDDEN_RESIDENCY_GRACE;
+        assert_eq!(timer.observe(prepared, false), ResidencyAction::Suspend);
+
+        timer.restart(prepared);
+        assert!(!timer.is_suspended());
+        // There is no surface, so pausing does nothing, but it must not suspend at once.
+        assert_eq!(timer.observe(prepared, false), ResidencyAction::Pause);
+        assert_eq!(timer.remaining_grace(prepared), HIDDEN_RESIDENCY_GRACE);
+
+        let expired = prepared + HIDDEN_RESIDENCY_GRACE;
+        assert_eq!(timer.observe(expired, false), ResidencyAction::Suspend);
+        assert!(timer.is_suspended());
     }
 }

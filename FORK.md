@@ -384,11 +384,13 @@ software and policy tests.
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/egui-wgpu/src/renderer.rs` | `Renderer` compiles its pipelines with the first `update_buffers`, or with the first upload of a sub-pixel atlas (`ensure_pipelines`) | Compiling took 330 ms for the first start on one PC, and 60 ms later. |
-| `crates/egui-wgpu/src/winit.rs` | `present_clear` presents one frame of the background colour. `pause` drops the surfaces. `suspend` drops the device too, and keeps only the adapter for `reopen_device` | On D3D12, listing the adapters opens a device on each of them and takes most of the time. |
+| `crates/egui-wgpu/src/renderer.rs` | `Renderer` compiles its pipelines with the first `update_buffers`, or with the first upload of a sub-pixel atlas (`ensure_pipelines`). It compiles them side by side (`renderer/side_by_side.rs`, **new**) | Compiling delays the first frame of a new device. |
+| `crates/egui-wgpu/src/egui.wgsl` | the manual texture filter is only compiled with `predictable_texture_filtering` (`override manual_texture_filtering`) | Only snapshot tests use it. On D3D12 it was half of the time for the shaders, once per pipeline. |
+| `crates/egui-wgpu/src/winit.rs` | `present_clear` presents one frame of the background colour. `pause` drops the surfaces. `suspend` drops the device too, and keeps only the adapter for `reopen_device`. `prepare` creates the device and the pipelines for a window that is still hidden | On D3D12, listing the adapters opens a device on each of them and takes most of the time. |
 | `crates/egui-wgpu/src/texture_snapshots.rs` | **new**: copies of the user textures, and the options of the font atlas | egui sends a texture only once, but a new device needs all of them again. The atlas is taken from the `Context`. |
 | `crates/egui-wgpu/src/lib.rs` | `RenderState::create` does not list the adapters for `WgpuSetup::Existing` | used for reopening, see above |
 | `crates/eframe/src/native/wgpu_integration.rs` | shows the window with `present_clear`, tracks the visibility the app asked for, and pauses and suspends the painter. A hidden window gets no surface, unless a screenshot needs one | |
+| `crates/eframe/src/epi.rs` | `Frame::prepare_to_show`, for `App::logic` of a hidden app that is likely to be shown soon. The device goes away again after 10 seconds if the window stays hidden | An app in the tray can use the time while the mouse button is down on its icon. |
 | `crates/eframe/src/native/winit_integration.rs` | `ResidencyTimer`: pause with the first hidden frame, suspend after 10 seconds (`HIDDEN_RESIDENCY_GRACE`) | Hiding is often short, and a new device makes restoring slow. |
 | `crates/eframe/src/native/software_integration.rs` | `sync_hidden_residency` drops the CPU renderer's frame buffer after the same 10 seconds, on every platform | A hidden window needs no pixels, and the first frame after a restore is a full paint anyway. |
 
@@ -404,6 +406,10 @@ hiding and restoring needs a window and a GPU. Checked by hand on 2026-12-22 wit
 and after 12 seconds in the background, screenshots are equal to the first one, with a user texture,
 a partial update of it and sub-pixel text. The log has one line for each new device
 (`Created the wgpu device in …`) and for the pipelines (`Compiled the egui pipelines in …`).
+
+Measured on 2026-12-24 (RTX 5070, D3D12, debug build of the app around it): the pipelines take 34 ms
+instead of 148 ms. After `prepare` a hidden window's first frame takes 5 ms instead of 130 ms, and
+`suspend` brings the video memory back to the 11 MB from before.
 
 ### 17. `egui`: a notch of the wheel ends cleanly
 

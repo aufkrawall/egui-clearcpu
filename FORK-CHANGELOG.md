@@ -5,8 +5,18 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 
 ## Unreleased
 
+### New
+
+- **`eframe::Frame::prepare_to_show`:** an app whose window is hidden can have the GPU device and the
+  pipelines created before it shows the window, for example while the mouse button is down on its tray
+  icon. The first frame then follows at once. If the window stays hidden, they are released again after
+  10 seconds.
+
 ### Improved
 
+- **GPU renderer, start and restore:** the shaders compile about four times faster on D3D12 (34 ms
+  instead of 148 ms on one PC). This shortens the first start, and showing a window that was hidden for
+  more than 10 seconds.
 - **CPU renderer, resizing on Windows:** the frame buffer is kept from one step of a resize to the
   next. In a 2240 x 1680 window that saves about 1.5 ms per step.
 - **CPU renderer, hidden windows on Windows:** the frame buffer is released 10 seconds after the window

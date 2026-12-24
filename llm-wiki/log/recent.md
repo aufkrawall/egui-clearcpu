@@ -1,5 +1,15 @@
 # Recent Log
 
+## 2026-12-24 - faster shaders, preparing a hidden window
+
+- Time to show a window after 10 s in the background (D3D12): device 44 to 90 ms, pipelines 120 to
+  180 ms, the rest 10 ms (FORK.md #16). FXC spent half of the pipeline time on the manual texture
+  filter, which only snapshot tests use, and compiled one pipeline after the other.
+- An idle device with its pipelines keeps 32 MB of video memory and 5 to 30 MB of private memory, so it
+  is still released after 10 s. `Frame::prepare_to_show` brings it back early instead.
+- Not used: a cache for the compiled shaders. wgpu has none for D3D12, and its own cache belongs to the
+  device. Passing DXBC ourselves needs a second set of shaders.
+
 ## 2026-12-24 - faster resizing, less memory while hidden, cheaper faded text
 
 - CPU renderer on Windows: one DIB for several steps of a resize, and none 10 s after hiding (FORK.md

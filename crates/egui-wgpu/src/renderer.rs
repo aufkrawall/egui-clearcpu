@@ -1,4 +1,5 @@
 mod lcd_text;
+mod side_by_side;
 
 use core::{num::NonZeroU64, ops::Range};
 use std::borrow::Cow;
@@ -14,6 +15,7 @@ use lcd_text::{
     lcd_shader_validation, lcd_texel_as_grayscale, normalized_bg_luma, normalized_contrast,
     normalized_gamma, subpixel_order_code, subpixel_text_supported, use_lcd_pipeline,
 };
+use side_by_side::side_by_side;
 
 // Only implements Send + Sync on wasm32 in order to allow storing wgpu resources on the type map.
 #[cfg(not(all(
@@ -606,7 +608,7 @@ impl Renderer {
     }
 
     /// Compiles the pipelines, unless that already happened.
-    fn ensure_pipelines(&mut self, device: &wgpu::Device) {
+    pub(crate) fn ensure_pipelines(&mut self, device: &wgpu::Device) {
         if self.pipelines.is_some() {
             return;
         }
@@ -644,6 +646,12 @@ impl Renderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             });
+
+        // CLEARCPU (#16): keeps the manual texture filter out of the compiled shader.
+        let constants = [(
+            "manual_texture_filtering",
+            f64::from(u8::from(options.predictable_texture_filtering)),
+        )];
 
         let create_pipeline = |label: &str,
                                module: &wgpu::ShaderModule,
@@ -690,14 +698,17 @@ impl Renderer {
                         blend: Some(blend),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default()
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &constants,
+                        ..Default::default()
+                    },
                 }),
                 multiview_mask: None,
                 cache: None,
             })
         };
 
-        let clear_pipeline = {
+        let clear_pipeline = || {
             profiling::scope!("create_clear_pipeline");
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("egui_clear"),
@@ -759,30 +770,40 @@ impl Renderer {
             dst_factor: wgpu::BlendFactor::One,
             operation: wgpu::BlendOperation::Add,
         };
-        let pipeline = create_pipeline(
-            "egui_pipeline",
-            &module,
-            if linear_framebuffer {
-                "fs_main_linear_framebuffer"
-            } else {
-                "fs_main_gamma_framebuffer"
-            },
-            wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                    operation: wgpu::BlendOperation::Add,
+        let pipeline = || {
+            create_pipeline(
+                "egui_pipeline",
+                &module,
+                if linear_framebuffer {
+                    "fs_main_linear_framebuffer"
+                } else {
+                    "fs_main_gamma_framebuffer"
                 },
-                alpha: alpha_blend,
-            },
-        );
+                wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: alpha_blend,
+                },
+            )
+        };
 
         // The font atlas can use a source color plus a per-channel coverage source. Both
         // sources share location 0; WGSL marks the second output with `@blend_src(1)`.
         // `supports_subpixel_text` already validated the complete shader on the CPU, so only
         // the backend's own compilation is left, kept in a bounded error scope. Any failure
         // drops only the LCD pipeline.
-        let lcd_pipeline = if Self::supports_subpixel_text(device) {
+        let lcd_pipeline = || {
+            if !Self::supports_subpixel_text(device) {
+                // Say why the pipeline was never attempted; the device feature alone no longer
+                // decides it.
+                if let Err(error) = lcd_shader_validation() {
+                    log::warn!("LCD shader validation failed; using grayscale pipeline: {error}");
+                }
+                return None;
+            }
             let source = lcd_shader_source();
             let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
@@ -836,14 +857,11 @@ impl Renderer {
                 }
             }
             if failed { None } else { Some(pipeline) }
-        } else {
-            // Say why the pipeline was never attempted; the device feature alone no longer
-            // decides it.
-            if let Err(error) = lcd_shader_validation() {
-                log::warn!("LCD shader validation failed; using grayscale pipeline: {error}");
-            }
-            None
         };
+
+        // CLEARCPU (#16): the error scopes above are per thread, so this one is not affected.
+        let (pipeline, clear_pipeline, lcd_pipeline) =
+            side_by_side(pipeline, clear_pipeline, lcd_pipeline);
 
         self.pipelines = Some(Pipelines {
             main: pipeline,

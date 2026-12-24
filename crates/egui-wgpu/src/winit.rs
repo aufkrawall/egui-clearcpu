@@ -613,31 +613,7 @@ impl Painter {
         viewport_id: ViewportId,
         size: winit::dpi::PhysicalSize<u32>,
     ) -> Result<(), crate::WgpuError> {
-        if self.render_state.is_none() {
-            let start = web_time::Instant::now();
-            let reopened = self.reopen_device(&surface).await;
-            let source = if reopened.is_some() {
-                "the previous adapter"
-            } else {
-                "a list of all adapters"
-            };
-            let render_state = match reopened {
-                Some(render_state) => render_state,
-                None => {
-                    RenderState::create(&self.config, &self.instance, Some(&surface), self.options)
-                        .await?
-                }
-            };
-            log::info!(
-                "Created the wgpu device in {:.0} ms from {source}",
-                start.elapsed().as_secs_f32() * 1000.0
-            );
-            self.max_texture_side =
-                Some(render_state.device.limits().max_texture_dimension_2d as usize);
-            self.texture_snapshots
-                .replay_into(&self.context, &render_state);
-            self.render_state = Some(render_state);
-        }
+        self.ensure_render_state(&surface).await?;
         self.install_surface(
             surface,
             topmost_visual,
@@ -647,6 +623,72 @@ impl Painter {
             false,
             self.support_transparent_backbuffer,
         );
+        Ok(())
+    }
+
+    /// Creates the device and the renderer that [`Self::suspend`] released, or the first ones.
+    async fn ensure_render_state(
+        &mut self,
+        surface: &wgpu::Surface<'static>,
+    ) -> Result<(), crate::WgpuError> {
+        if self.render_state.is_some() {
+            return Ok(());
+        }
+        let start = web_time::Instant::now();
+        let reopened = self.reopen_device(surface).await;
+        let source = if reopened.is_some() {
+            "the previous adapter"
+        } else {
+            "a list of all adapters"
+        };
+        let render_state = match reopened {
+            Some(render_state) => render_state,
+            None => {
+                RenderState::create(&self.config, &self.instance, Some(surface), self.options)
+                    .await?
+            }
+        };
+        log::info!(
+            "Created the wgpu device in {:.0} ms from {source}",
+            start.elapsed().as_secs_f32() * 1000.0
+        );
+        self.max_texture_side =
+            Some(render_state.device.limits().max_texture_dimension_2d as usize);
+        self.texture_snapshots
+            .replay_into(&self.context, &render_state);
+        self.render_state = Some(render_state);
+        Ok(())
+    }
+
+    /// CLEARCPU (#16): gets everything ready for a window that is about to be shown, except for
+    /// its surface.
+    ///
+    /// After [`Self::suspend`] this opens the device again and compiles the pipelines, so the
+    /// window's first frame does not have to. If they are still there, it does nothing. Call
+    /// [`Self::suspend`] to release them again if the window stays hidden after all.
+    ///
+    /// # Errors
+    /// If there is no surface or no device for this window.
+    pub async fn prepare(
+        &mut self,
+        window: &Arc<winit::window::Window>,
+    ) -> Result<(), crate::WgpuError> {
+        profiling::function_scope!();
+
+        if self.render_state.is_none() {
+            // Only to pick a matching adapter and format. It has no swapchain yet.
+            let surface = match self.create_topmost_surface(window) {
+                Some((surface, _visual)) => surface,
+                None => self.instance.create_surface(Arc::clone(window))?,
+            };
+            self.ensure_render_state(&surface).await?;
+        }
+        if let Some(render_state) = &self.render_state {
+            render_state
+                .renderer
+                .write()
+                .ensure_pipelines(&render_state.device);
+        }
         Ok(())
     }
 

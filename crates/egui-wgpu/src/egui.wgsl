@@ -139,6 +139,12 @@ const WRAP_MODE_CLAMP_TO_EDGE: u32 = 0u;
 const WRAP_MODE_REPEAT: u32 = 1u;
 const WRAP_MODE_MIRRORED_REPEAT: u32 = 2u;
 
+/// CLEARCPU (#16): `predictable_texture_filtering`, known when the pipeline is compiled.
+///
+/// The manual filter below takes D3D12's shader compiler much longer than the rest of the
+/// shader, and only snapshot tests use it.
+override manual_texture_filtering: bool = true;
+
 /// Texture flags, only read when `predictable_texture_filtering` is on.
 ///
 /// Bit 0: `TEX_FLAG_NEAREST`.
@@ -162,7 +168,7 @@ fn wrap_texel_coord(coord: vec2<i32>, texture_size: vec2<i32>) -> vec2<i32> {
 
 
 fn sample_texture(in: VertexOutput) -> vec4<f32> {
-    if r_locals.predictable_texture_filtering == 0 {
+    if !manual_texture_filtering || r_locals.predictable_texture_filtering == 0 {
         // Hardware filtering: fast, but varies across GPUs and drivers.
         return textureSample(r_tex_color, r_tex_sampler, in.tex_coord);
     } else {

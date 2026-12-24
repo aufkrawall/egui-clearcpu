@@ -878,6 +878,10 @@ pub struct Frame {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) activation_token: Option<String>,
 
+    /// See [`Frame::prepare_to_show`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) prepare_to_show: bool,
+
     /// See [`Self::embedded_views`].
     pub(crate) embedded_views: crate::EmbeddedViews,
 }
@@ -922,6 +926,8 @@ impl Frame {
             window: None,
             #[cfg(not(target_arch = "wasm32"))]
             activation_token: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            prepare_to_show: false,
             storage: None,
             #[cfg(feature = "wgpu_no_default_features")]
             wgpu_render_state: None,
@@ -1053,6 +1059,21 @@ impl Frame {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn take_activation_token(&mut self) -> Option<String> {
         self.activation_token.take()
+    }
+
+    /// Get the renderer ready for showing a hidden window (CLEARCPU #16).
+    ///
+    /// A window that stays hidden for a while gives its GPU device back, and creating a new one
+    /// delays the first frame when the window is shown again. Call this from [`App::logic`] once
+    /// it is likely that the window is about to be shown, for example because the mouse button
+    /// went down on the app's tray icon.
+    ///
+    /// If the window stays hidden, the device is given back again after the usual grace.
+    ///
+    /// Only does something for a hidden window of the `wgpu` renderer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prepare_to_show(&mut self) {
+        self.prepare_to_show = true;
     }
 
     /// A reference to the underlying [`glow`] (OpenGL) context.

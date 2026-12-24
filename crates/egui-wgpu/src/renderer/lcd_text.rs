@@ -412,6 +412,21 @@ mod tests {
         assert!(core::ptr::eq(first, lcd_shader_validation()));
     }
 
+    /// `Renderer` sets this constant by name for both pipelines.
+    #[test]
+    fn both_shaders_can_leave_out_the_manual_texture_filter() {
+        for source in [include_str!("../egui.wgsl"), &lcd_shader_source()] {
+            let module = wgpu::naga::front::wgsl::parse_str(source).expect("valid WGSL");
+            assert!(
+                module
+                    .overrides
+                    .iter()
+                    .any(|(_, constant)| constant.name.as_deref()
+                        == Some("manual_texture_filtering"))
+            );
+        }
+    }
+
     #[test]
     fn lcd_pipeline_is_only_for_default_subpixel_font_atlas() {
         let mode = epaint::text::SubpixelMode::Rgb;

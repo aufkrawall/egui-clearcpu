@@ -803,11 +803,15 @@ impl WgpuWinitRunning<'_> {
                 }
             }
 
+            let prepare_to_show = core::mem::take(&mut integration.frame.prepare_to_show);
+
             let (became_visible, any_visible_after) = {
                 let shared_ref = shared.borrow();
                 let viewport = shared_ref.viewports.get(&viewport_id);
                 let window = viewport.and_then(|viewport| viewport.window.as_deref());
-                sleep_if_invisible_or_minimized(window);
+                if !prepare_to_show {
+                    sleep_if_invisible_or_minimized(window);
+                }
                 (
                     // Not on a logic-only pass of a visible window: that one still waits for
                     // the redraw it asked for.
@@ -823,8 +827,22 @@ impl WgpuWinitRunning<'_> {
                     egui_ctx,
                     painter,
                     residency,
+                    viewports,
                     ..
                 } = &mut *shared_mut;
+                // CLEARCPU (#16): the grace starts again, so what this creates goes away again
+                // if the window stays hidden.
+                if prepare_to_show
+                    && !any_visible_after
+                    && let Some(window) = viewports
+                        .get(&viewport_id)
+                        .and_then(|viewport| viewport.window.as_ref())
+                {
+                    match pollster::block_on(painter.prepare(window)) {
+                        Ok(()) => residency.restart(Instant::now()),
+                        Err(err) => log::warn!("Failed to prepare a hidden window: {err}"),
+                    }
+                }
                 apply_residency(
                     &mut integration.frame.wgpu_render_state,
                     painter,
@@ -849,6 +867,7 @@ impl WgpuWinitRunning<'_> {
         // Runs the update, which could call immediate viewports,
         // so make sure we hold no locks here!
         let full_output = integration.update(app.as_mut(), viewport_ui_cb.as_deref(), raw_input);
+        integration.frame.prepare_to_show = false; // It is about to be painted anyway.
 
         // ------------------------------------------------------------
 
