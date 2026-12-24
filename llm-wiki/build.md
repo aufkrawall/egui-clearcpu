@@ -8,24 +8,26 @@ Last verified: 2026-12-22
 
 1. `cargo fmt --check` for the crates below
 2. `cargo clippy --all-targets` for them, with warnings as errors
-3. the same for eframe with only the software renderer, and for `egui_kittest` with all features
+3. the same for eframe with only the software renderer, for `egui_kittest` with all features, and for
+   `egui_glow` with `winit`
 4. the tests for the crates below and for the software build
 
 Crates: `emath`, `ecolor`, `epaint`, `epaint_default_fonts`, `egui`, `egui-winit`, `egui_glow`,
 `egui-wgpu`, `eframe`, `egui_software`. `--fix` formats instead of checking.
 
-The gate only checks that the manual GPU suite in `egui_kittest` builds. The software build has its
+The gate only checks that the manual GPU tests in `egui_kittest` and `egui_glow` build. The software build has its
 own steps because `software` is not a default feature. It uses the feature list
 `accesskit,default_fonts,software,wayland,x11`, without the wgpu backend.
 
 ## Manual GPU suite
 
-Compares `egui-wgpu` with `egui_software` on real hardware. The tests are ignored by default and
-fail, rather than skip, when the variable or a D3D12/Vulkan adapter with dual-source blending is
-missing.
+Compares `egui-wgpu` and `egui_glow` with `egui_software` on real hardware. The tests are ignored by
+default and fail, rather than skip, when the variable, a D3D12/Vulkan adapter with dual-source
+blending or an OpenGL driver is missing.
 
 ```
 CLEARCPU_RUN_GPU_TESTS=1 cargo test -p egui_kittest --features wgpu --test subpixel_text -- --ignored --test-threads=1 --nocapture
+CLEARCPU_RUN_GPU_TESTS=1 cargo test -p egui_glow --features winit --test grayscale_text -- --ignored --nocapture
 ```
 
 `CLEARCPU_GPU_BACKEND=dx12|vulkan` narrows the run. `CLEARCPU_PARITY_DUMP=<dir>` keeps both images

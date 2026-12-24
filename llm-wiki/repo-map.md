@@ -15,7 +15,8 @@ Only what the fork adds or changes. `git diff --stat <base>..clearcpu` is the au
 | `crates/egui-wgpu/src/renderer/lcd_text.rs` | helpers and tests for LCD text |
 | `crates/egui-wgpu/src/texture_snapshots.rs` | texture copies for a new device |
 | `crates/egui-winit/src/input_pacing.rs` | when mouse moves and wheel events repaint |
-| `crates/egui_kittest/tests/subpixel_text.rs` | manual GPU suite |
+| `crates/egui_kittest/tests/subpixel_text.rs` | manual GPU suite for wgpu |
+| `crates/egui_glow/tests/grayscale_text.rs` | manual GPU test for OpenGL |
 | `crates/egui/tests/wheel_pacing.rs` | smoothing of a wheel notch, frame by frame |
 | `crates/egui/tests/popup_scroll.rs` | popup and scroll-area regression test |
 | `scripts/check_fork.py`, `scripts/local-checkout.toml` | gate, and building another project against this checkout |

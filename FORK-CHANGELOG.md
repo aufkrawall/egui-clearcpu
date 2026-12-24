@@ -10,7 +10,8 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 - **Text like Windows' own:** sub-pixel text and `AtBlend` grayscale text use the blend formula of
   DirectWrite. With Windows' parameters, the pixels match Direct2D up to rounding.
 - **GPU and CPU text match on every background:** the GPU no longer has to know the page colour.
-  They now differ by at most 3 of 255 on normal (`Unorm`) surfaces; before, up to 8.
+  They now differ by at most 3 of 255 on normal (`Unorm`) surfaces; before, up to 8. This includes
+  OpenGL's grayscale text.
 - **Round letters:** curves in small sub-pixel text are drawn exactly. Their lines were up to a
   quarter of a pixel off.
 

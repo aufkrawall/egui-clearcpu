@@ -120,11 +120,12 @@ out   = mix(background, text, alpha)
 - LCD text takes `f` per channel. Grayscale text takes one weighted mean and has its own contrast.
 - The CPU renderer keeps tables for the last 16 text colours. The shaders calculate it per pixel.
 - Text opacity is applied after the correction. Before it, fading would change the weight.
-- GDI interop (`IDWriteBitmapRenderTarget`) blends ClearType with an older formula. Do not measure
-  against it.
+- GDI, and DirectWrite's GDI interop (`IDWriteBitmapRenderTarget`), blend ClearType with an older
+  formula that is lighter on dark surfaces. Do not measure against them. XAML gives the same weight
+  as Direct2D.
 
-Measured on D3D12 and Vulkan with `Unorm` targets, CPU and GPU differ by at most 3 of 255, upright
-and italic, LCD and grayscale.
+Measured with `Unorm` targets, CPU and GPU differ by at most 3 of 255, upright and italic: on D3D12
+and Vulkan for LCD and grayscale text, on OpenGL for grayscale text, the only kind it draws.
 
 sRGB targets blend in linear space. There the LCD shader converts the alpha for an assumed page:
 luminance 0.13 behind light text, 0.96 behind dark text. On typical pages upright text is then at

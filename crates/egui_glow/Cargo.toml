@@ -69,7 +69,15 @@ winit = { workspace = true, optional = true, default-features = false, features 
 [dev-dependencies]
 glutin = { workspace = true, default-features = true } # examples/pure_glow
 glutin-winit = { workspace = true, default-features = true }
+# CLEARCPU (#21): tests/grayscale_text.rs
+egui = { workspace = true, features = ["default_fonts"] }
+egui_software.workspace = true
 
 [[example]]
 name = "pure_glow"
 required-features = ["winit", "egui/default_fonts"]
+
+# CLEARCPU (#21)
+[[test]]
+name = "grayscale_text"
+required-features = ["winit"]

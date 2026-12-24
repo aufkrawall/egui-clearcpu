@@ -13,7 +13,9 @@
 - With the right blend and positions, `vello_cpu`'s curve tolerance made up a quarter of the RMS error
   that was left in LCD text and half of it in grayscale text.
 - Tried without gain: skrifa's newer ClearType scaler, the LCD hinting mode for grayscale text.
-- Not measured: other GPUs than NVIDIA, a real Linux desktop, macOS.
+- The Glow shader is compared too, in 192 cases (GLSL 1.20 and 1.40): at most 3 of 255 off. The new
+  test fails without the correction, with other colour weights, and with another contrast fade.
+- Not measured: other GPUs than NVIDIA, a real Linux desktop, macOS, OpenGL ES.
 
 ## 2026-12-24 - faster shaders, preparing a hidden window (0.38.1-clearcpu.4)
 

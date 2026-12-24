@@ -56,8 +56,12 @@ def main() -> int:
         ("format", ["fmt", *crates] + ([] if args.fix else ["--", "--check"])),
         ("clippy", ["clippy", *crates, "--all-targets", *deny]),
         ("clippy, software renderer", ["clippy", *SOFTWARE, "--all-targets", *deny]),
-        # Its GPU suite is run by hand, so make sure that it still builds.
+        # The GPU tests of these two are run by hand, so make sure that they still build.
         ("clippy, egui_kittest", ["clippy", "-p", "egui_kittest", "--all-features", "--all-targets", *deny]),
+        (
+            "clippy, egui_glow",
+            ["clippy", "-p", "egui_glow", "--features", "winit,wayland,x11", "--all-targets", *deny],
+        ),
         ("tests", ["test", "--no-fail-fast", *crates]),
         ("tests, software renderer", ["test", "--no-fail-fast", *SOFTWARE]),
     ]

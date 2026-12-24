@@ -1466,6 +1466,7 @@ dependencies = [
  "document-features",
  "egui",
  "egui-winit",
+ "egui_software",
  "glow",
  "glutin",
  "glutin-winit",

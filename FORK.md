@@ -495,6 +495,7 @@ draws raw coverage. With the variant off, grayscale output is byte-identical to 
 | `crates/egui_software/src/{curves.rs,text.rs,raster.rs,lib.rs,damage.rs}` | **new** `TextCurves`: tables for the last 16 text colors, and direct evaluation for interpolated colors; `Painter::set_text_options`; the parameters are part of `FrameKey` | Blit and triangle paths stay in agreement (`tests/text.rs`), a new parameter repaints |
 | `crates/egui-wgpu/src/{egui.wgsl,egui_lcd.wgsl,renderer.rs}` | `corrected_text_alpha`, used by the LCD shader and by `gray_text_texel` in `fs_main_*`; the font atlas is drawn with a second uniform bind group whose `font_atlas` flag is 1 (no extra pipeline) | The shader must tell glyph coverage from user textures; a third pipeline would cost startup compile time |
 | `crates/egui_glow/src/{painter.rs,shader/fragment.glsl}` | the same formula for grayscale text, set per mesh (only for `TextureId::default()`), `Painter::set_text_options` | OpenGL draws the same weight |
+| `crates/egui_glow/{tests/grayscale_text.rs,Cargo.toml}` | **new, manual** — the Glow shader against `egui_software` in a hidden window's context: GLSL 1.20 and 1.40, dithering on and off, 1.0-2.0 `ppp`; dev-dependencies for it | Glow has no wgpu test renderer |
 | `crates/eframe/src/native/{software_integration,glow_integration}.rs` | publish the atlas's `TextOptions` to the painter before painting | |
 | `crates/egui_kittest/{src/wgpu.rs,tests/subpixel_text.rs}` | `set_text_options`; CPU-vs-GPU parity of LCD and grayscale text, light and dark, corrected and plain, with a bundled and a system font at 1.0-2.0 `ppp`, on every backend; `CLEARCPU_PARITY_DUMP=<dir>` keeps failing frames | Hardware evidence for the shader paths, with bounds taken from measurements |
 
@@ -502,8 +503,8 @@ draws raw coverage. With the variant off, grayscale output is byte-identical to 
 round glyphs against an eight times larger one. `egui_software` covers the tables, the cache and the
 damage key; `tests/text.rs` `identical_with_the_grayscale_alpha_correction`; `egui-wgpu` uniform
 layout and Naga validation; the manual hardware suite. On sRGB targets the ordinary pipeline blends
-every fill in linear space, so grayscale text there is reported but not bounded. The Glow shader has
-only been compiled, not compared.
+every fill in linear space, so grayscale text there is reported but not bounded. A second manual test
+(`egui_glow`'s `grayscale_text`) compares the Glow shader.
 
 ### 22. `eframe` + `egui-wgpu`: frame pacing on X11, deferred live resize, hidden Wayland start
 
