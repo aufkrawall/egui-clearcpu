@@ -3,6 +3,27 @@
 Changes of this fork relative to upstream egui. Upstream's own changes are in
 [CHANGELOG.md](CHANGELOG.md). Tags are named `<egui release>-clearcpu.<n>`.
 
+## Unreleased
+
+### Improved
+
+- **Text like Windows' own:** sub-pixel text and `AtBlend` grayscale text use the blend formula of
+  DirectWrite. With Windows' parameters, the pixels match Direct2D up to rounding.
+- **GPU and CPU text match on every background:** the GPU no longer has to know the page colour.
+  They now differ by at most 3 of 255 on normal (`Unorm`) surfaces; before, up to 8.
+- **Round letters:** curves in small sub-pixel text are drawn exactly. Their lines were up to a
+  quarter of a pixel off.
+
+### Changed
+
+- **`FontColorTransferFunction::AtBlend`** replaces `PolarityGamma`. The weight of grayscale text now
+  comes from `text_gamma` and the new `TextOptions::text_grayscale_contrast`.
+- **`text_gamma` and `text_contrast`** now mean the same as in DirectWrite. Pass the platform's values
+  unchanged. For plain blending, as in FreeType with cairo, use gamma 1 and contrast 0.
+- **Removed:** `TextOptions::text_background_luma` and `text_inverse_background_luma`,
+  `epaint::polarity_split`, `epaint::text_is_light`, and the separate text setters of the painters.
+  Use `set_text_options`.
+
 ## 0.38.1-clearcpu.4 - 2026-12-24
 
 ### New

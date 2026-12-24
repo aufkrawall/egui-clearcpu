@@ -11,8 +11,10 @@
 use std::sync::Arc;
 
 use egui::{
-    Color32, FontId, Pos2, Theme, Vec2, emath::TSTransform, epaint::TextShape,
-    epaint::text::SubpixelMode,
+    Color32, FontId, Pos2, Theme, Vec2,
+    emath::TSTransform,
+    epaint::TextShape,
+    epaint::{FontColorTransferFunction, text::SubpixelMode},
 };
 use egui_kittest::{Harness, wgpu::WgpuTestRenderer};
 use egui_wgpu::{RendererOptions, WgpuSetup};
@@ -256,23 +258,30 @@ fn bgr_swaps_the_colored_channel_order() {
 fn tinted_contrast_and_text_alpha_still_blend() {
     require_hardware("tinted_contrast_and_text_alpha_still_blend");
 
+    // Only darker text gets the contrast boost.
+    let text_color = Color32::from_gray(90);
     let no_contrast = render(RenderConfig {
         contrast: 0.0,
+        text_color,
         ..Default::default()
     });
-    let contrast = render(RenderConfig::default());
+    let contrast = render(RenderConfig {
+        text_color,
+        ..Default::default()
+    });
     assert!(
         tinted_contrast_changes(&no_contrast, &contrast) > 10,
-        "tinted LCD coverage must also receive the contrast curve"
+        "tinted LCD coverage must also receive the contrast boost"
     );
 
+    let opaque = render(RenderConfig::default());
     let translucent = render(RenderConfig {
         text_color: Color32::from_white_alpha(128),
         ..Default::default()
     });
     assert!(ink(&translucent) > 0, "translucent text drew no ink");
     assert!(
-        ink(&translucent) < ink(&contrast),
+        ink(&translucent) < ink(&opaque),
         "translucent text must blend below opaque text"
     );
 
@@ -433,17 +442,9 @@ struct ParityCase {
     fg_dim: Color32,
     subpixel: SubpixelMode,
     gamma: f32,
+    /// Used for LCD and for grayscale text.
     contrast: f32,
-    bg_luma: f32,
-    inverse_bg_luma: f32,
 }
-
-/// A crisp grayscale curve: slightly bolder light text, slightly thinner dark text.
-const SHARP_GRAY: egui::epaint::FontColorTransferFunction =
-    egui::epaint::FontColorTransferFunction::PolarityGamma {
-        light_text: 0.80,
-        dark_text: 1.15,
-    };
 
 /// A face to run the parity scene with, beyond egui's bundled default.
 ///
@@ -508,9 +509,8 @@ fn render_parity_scene<R: egui_kittest::TestRenderer + 'static>(
                 opts.subpixel = case.subpixel;
                 opts.text_gamma = case.gamma;
                 opts.text_contrast = case.contrast;
-                opts.text_background_luma = case.bg_luma;
-                opts.text_inverse_background_luma = case.inverse_bg_luma;
-                opts.color_transfer_function = SHARP_GRAY;
+                opts.text_grayscale_contrast = case.contrast;
+                opts.color_transfer_function = FontColorTransferFunction::AtBlend;
             });
             ui.painter()
                 .rect_filled(ui.ctx().content_rect(), 0.0, case.bg);
@@ -602,26 +602,22 @@ struct ParityBounds {
     italic: (u8, f64),
 }
 
-/// Bounds from the D3D12 and Vulkan measurements of 2026-11-27; see
+/// The D3D12 and Vulkan measurements of 2026-12-24 plus a small margin; see
 /// `llm-wiki/render-pipeline.md`.
 ///
-/// The LCD maxima are isolated pixels with known causes, not drift: where two glyph quads
-/// overlap (adjacent glyphs' one-pixel LCD margins) the GPU blends the second glyph as if
-/// it landed on the calibrated surface, but the pixel already holds the first glyph's ink
-/// (measured up to 7 LSB; 10 under an earlier, steeper 1.98 Light gamma); italic rows add
-/// the 1/16 px vs 1/256 px vertex-snapping difference on sheared edges (up to 8, was 13).
-/// The maxima keep headroom for the steeper curve a user's `ClearType` tuning can select;
-/// the means are what pins the calibration.
-fn parity_bounds(grayscale: bool) -> ParityBounds {
-    if grayscale {
+/// Both renderers evaluate the same formula, so on `Unorm` surfaces only rounding is left. Italic
+/// text adds the CPU rasterizer's coarser vertex snapping (1/16 px against 1/256 px). An sRGB
+/// surface blends in linear space, where the shader has to guess the background.
+fn parity_bounds(srgb_target: bool) -> ParityBounds {
+    if srgb_target {
         ParityBounds {
-            upright: (3, 0.6),
-            italic: (4, 0.75),
+            upright: (6, 2.1),
+            italic: (16, 2.8),
         }
     } else {
         ParityBounds {
-            upright: (11, 1.15),
-            italic: (14, 1.7),
+            upright: (4, 0.6),
+            italic: (4, 0.8),
         }
     }
 }
@@ -629,7 +625,7 @@ fn parity_bounds(grayscale: bool) -> ParityBounds {
 /// The real shaders against the CPU renderer, on typical dark and light surfaces and scales.
 ///
 /// Tolerances are the measured worst case plus a small margin, not a loose bound: a
-/// regression in `egui_lcd.wgsl`'s calibration or `egui.wgsl`'s grayscale curve shows up as
+/// regression in the shaders' alpha correction shows up as
 /// a broken bound here. Every case prints its measured numbers, so the documentation can
 /// quote real results.
 #[test]
@@ -651,43 +647,39 @@ fn cpu_and_gpu_match_on_dark_and_light_surfaces() {
         subpixel,
         gamma,
         contrast,
-        bg_luma: 0.13,
-        inverse_bg_luma: -1.0,
     };
-    let light = |label, bg, fg_primary, fg_dim, subpixel| ParityCase {
+    let light = |label, bg, fg_primary, fg_dim, subpixel, gamma, contrast| ParityCase {
         label,
         theme: Theme::Light,
         bg,
         fg_primary,
         fg_dim,
         subpixel,
-        gamma: 1.584,
-        contrast: 0.0,
-        bg_luma: 0.96,
-        inverse_bg_luma: 0.13,
+        gamma,
+        contrast,
     };
     let rgb = Color32::from_rgb;
     let cases = [
         dark(
-            "lcd_dark_sharp_#191919",
+            "lcd_dark_#191919",
             rgb(0x19, 0x19, 0x19),
             Color32::WHITE,
             rgb(0x9d, 0x9d, 0x9d),
             SubpixelMode::Rgb,
-            1.404,
-            0.0,
+            1.8,
+            0.5,
         ),
         dark(
-            "lcd_dark_sharp_#2b2b2b",
+            "lcd_dark_#2b2b2b_accent",
             rgb(0x2b, 0x2b, 0x2b),
-            Color32::WHITE,
+            rgb(0x4c, 0xc2, 0xff),
             rgb(0x9d, 0x9d, 0x9d),
             SubpixelMode::Rgb,
-            1.404,
-            0.0,
+            1.8,
+            0.5,
         ),
         dark(
-            "lcd_dark_standard_translucent",
+            "lcd_dark_translucent",
             rgb(0x21, 0x21, 0x21),
             Color32::from_white_alpha(128),
             rgb(0x9d, 0x9d, 0x9d),
@@ -695,43 +687,69 @@ fn cpu_and_gpu_match_on_dark_and_light_surfaces() {
             1.8,
             0.5,
         ),
+        dark(
+            "lcd_dark_plain",
+            rgb(0x19, 0x19, 0x19),
+            Color32::WHITE,
+            rgb(0x9d, 0x9d, 0x9d),
+            SubpixelMode::Rgb,
+            1.0,
+            0.0,
+        ),
         light(
-            "lcd_light_sharp_#f3f3f3",
+            "lcd_light_#f3f3f3",
             rgb(0xf3, 0xf3, 0xf3),
             rgb(0x1a, 0x1a, 0x1a),
             rgb(0x5f, 0x5f, 0x5f),
             SubpixelMode::Rgb,
+            1.8,
+            0.5,
         ),
-        // White toast text in the Light theme: opposite polarity, inverse surface.
+        // White toast text in the light theme.
         light(
-            "lcd_light_sharp_toast_#212121",
+            "lcd_light_toast_#212121",
             rgb(0x21, 0x21, 0x21),
             Color32::WHITE,
             rgb(0xc8, 0xc8, 0xc8),
             SubpixelMode::Rgb,
+            1.8,
+            0.5,
         ),
         dark(
-            "gray_dark_sharp_#191919",
+            "gray_dark_#191919",
             rgb(0x19, 0x19, 0x19),
             Color32::WHITE,
             rgb(0x9d, 0x9d, 0x9d),
             SubpixelMode::Off,
-            1.404,
+            1.8,
+            1.0,
+        ),
+        dark(
+            "gray_dark_plain",
+            rgb(0x19, 0x19, 0x19),
+            Color32::WHITE,
+            rgb(0x9d, 0x9d, 0x9d),
+            SubpixelMode::Off,
+            1.0,
             0.0,
         ),
         light(
-            "gray_light_sharp_#f3f3f3",
+            "gray_light_#f3f3f3",
             rgb(0xf3, 0xf3, 0xf3),
             rgb(0x1a, 0x1a, 0x1a),
             rgb(0x5f, 0x5f, 0x5f),
             SubpixelMode::Off,
+            1.8,
+            1.0,
         ),
         light(
-            "gray_light_sharp_toast_#212121",
+            "gray_light_toast_#212121",
             rgb(0x21, 0x21, 0x21),
             Color32::WHITE,
             rgb(0xc8, 0xc8, 0xc8),
             SubpixelMode::Off,
+            1.8,
+            1.0,
         ),
     ];
 
@@ -828,7 +846,7 @@ fn cpu_and_gpu_match_on_dark_and_light_surfaces() {
                         if case.subpixel.is_off() && srgb_target {
                             continue;
                         }
-                        let bounds = parity_bounds(case.subpixel.is_off());
+                        let bounds = parity_bounds(srgb_target);
                         for (row_label, d, (max_allowed, mean_allowed)) in [
                             ("upright", &upright, bounds.upright),
                             ("italic", &italic, bounds.italic),

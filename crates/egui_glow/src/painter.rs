@@ -87,11 +87,12 @@ pub struct Painter {
     program: glow::Program,
     u_screen_size: glow::UniformLocation,
     u_sampler: glow::UniformLocation,
-    /// CLEARCPU: render-time grayscale curve uniform (`None` if the driver dropped it).
-    u_gray_text: Option<glow::UniformLocation>,
-    /// `[light_text, dark_text, polarity_split]` for raw-coverage atlases, or `None` when
-    /// the atlas already holds final alpha.
-    gray_text: Option<[f32; 3]>,
+    /// CLEARCPU (#21): alpha correction for grayscale text. The locations are `None` if the
+    /// driver dropped the uniforms.
+    u_text_gamma_ratios: Option<glow::UniformLocation>,
+    u_text_grayscale_contrast: Option<glow::UniformLocation>,
+    /// `None` if the atlas already holds final alpha.
+    gray_text: Option<egui::epaint::text::GlyphBlend>,
     is_webgl_1: bool,
     vao: crate::vao::VertexArrayObject,
     srgb_textures: bool,
@@ -217,7 +218,9 @@ impl Painter {
             gl.delete_shader(frag);
             let u_screen_size = gl.get_uniform_location(program, "u_screen_size").unwrap();
             let u_sampler = gl.get_uniform_location(program, "u_sampler").unwrap();
-            let u_gray_text = gl.get_uniform_location(program, "u_gray_text");
+            let u_text_gamma_ratios = gl.get_uniform_location(program, "u_text_gamma_ratios");
+            let u_text_grayscale_contrast =
+                gl.get_uniform_location(program, "u_text_grayscale_contrast");
 
             let vbo = gl.create_buffer()?;
 
@@ -264,7 +267,8 @@ impl Painter {
                 program,
                 u_screen_size,
                 u_sampler,
-                u_gray_text,
+                u_text_gamma_ratios,
+                u_text_grayscale_contrast,
                 gray_text: None,
                 is_webgl_1,
                 vao,
@@ -488,36 +492,33 @@ impl Painter {
         }
     }
 
-    /// CLEARCPU: take the render-time grayscale curve from the font atlas's options
-    /// ([`egui::epaint::FontColorTransferFunction::PolarityGamma`]). Without this call a
-    /// raw-coverage atlas draws raw coverage.
+    /// CLEARCPU (#21): follow the options the font atlas was rasterized with.
+    ///
+    /// Without this call, an atlas made with
+    /// [`egui::epaint::FontColorTransferFunction::AtBlend`] draws uncorrected coverage.
     pub fn set_text_options(&mut self, options: &egui::epaint::text::TextOptions) {
-        self.gray_text =
-            options
-                .color_transfer_function
-                .render_time_exponents()
-                .map(|[light, dark]| {
-                    let split = egui::epaint::polarity_split(
-                        options.text_background_luma,
-                        options.text_inverse_background_luma,
-                    );
-                    [light, dark, split]
-                });
+        self.gray_text = (options.color_transfer_function
+            == egui::epaint::FontColorTransferFunction::AtBlend)
+            .then(|| options.into());
     }
 
     #[inline(never)] // Easier profiling
     fn paint_mesh(&mut self, mesh: &Mesh) {
         debug_assert!(mesh.is_valid(), "Mesh is not valid");
         if let Some(texture) = self.texture(mesh.texture_id) {
-            if let Some(location) = &self.u_gray_text {
-                let gray = self
-                    .gray_text
-                    .filter(|_| mesh.texture_id == egui::TextureId::default());
-                let [light, dark, reference] = gray.unwrap_or([0.0; 3]);
-                let enabled = if gray.is_some() { 1.0 } else { 0.0 };
-                unsafe {
-                    self.gl
-                        .uniform_4_f32(Some(location), light, dark, reference, enabled);
+            let gray_text = self
+                .gray_text
+                .filter(|_| mesh.texture_id == egui::TextureId::default());
+            unsafe {
+                self.gl.uniform_1_f32(
+                    self.u_text_grayscale_contrast.as_ref(),
+                    gray_text.map_or(-1.0, |blend| blend.grayscale_contrast()),
+                );
+                if let Some(blend) = gray_text {
+                    self.gl.uniform_4_f32_slice(
+                        self.u_text_gamma_ratios.as_ref(),
+                        &blend.gamma_ratios(),
+                    );
                 }
             }
             unsafe {

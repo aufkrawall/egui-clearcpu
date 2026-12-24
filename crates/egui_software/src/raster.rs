@@ -32,8 +32,7 @@
 
 use ecolor::Color32;
 
-use crate::gamma::TextGamma;
-use crate::gray::GrayTextCurves;
+use crate::curves::TextCurves;
 use crate::target::{PixelRect, Target};
 use crate::texture::{LcdAtlasSample, Texture};
 
@@ -94,38 +93,23 @@ pub fn triangle(
     v: [ScreenVertex; 3],
     texture: Option<&Texture>,
 ) {
-    triangle_impl(target, clip, v, texture, None, None);
+    triangle_impl(target, clip, v, texture, None);
 }
 
 /// Rasterize a triangle that samples the managed font atlas.
 ///
-/// Identical to [`triangle`] except that `gray` -- the render-time grayscale curve of a
-/// raw-coverage atlas -- is applied to each filtered coverage texel, using the
-/// interpolated vertex colour's polarity, exactly where the GPU shaders apply it.
-pub(crate) fn triangle_font(
+/// Used for everything the direct glyph blit cannot draw, such as italic or rotated text. LCD
+/// texels are reduced to their mean coverage before filtering, because their stripes no longer
+/// line up with the panel's. `curves` turns coverage into alpha like for upright text. Colour
+/// glyphs and untextured geometry in the same atlas pass through unchanged.
+pub(crate) fn triangle_text(
     target: &mut Target<'_>,
     clip: PixelRect,
     v: [ScreenVertex; 3],
-    texture: Option<&Texture>,
-    gray: Option<&GrayTextCurves>,
+    atlas: &Texture,
+    curves: &mut TextCurves,
 ) {
-    triangle_impl(target, clip, v, texture, None, gray);
-}
-
-/// Rasterize transformed text whose font-atlas mesh contains LCD coverage.
-///
-/// LCD texels are reduced to their mean coverage before filtering and blended through
-/// `gamma` (matching upright LCD text weight and `egui_lcd.wgsl`'s off-grid fallback);
-/// color glyphs and ordinary texels in the same atlas pass through unchanged.
-pub(crate) fn triangle_gray_lcd(
-    target: &mut Target<'_>,
-    clip: PixelRect,
-    v: [ScreenVertex; 3],
-    texture: Option<&Texture>,
-    gamma: &TextGamma,
-    gray: Option<&GrayTextCurves>,
-) {
-    triangle_impl(target, clip, v, texture, Some(gamma), gray);
+    triangle_impl(target, clip, v, Some(atlas), Some(curves));
 }
 
 fn triangle_impl(
@@ -133,8 +117,7 @@ fn triangle_impl(
     clip: PixelRect,
     v: [ScreenVertex; 3],
     texture: Option<&Texture>,
-    lcd_gamma: Option<&TextGamma>,
-    gray: Option<&GrayTextCurves>,
+    curves: Option<&mut TextCurves>,
 ) {
     let mut v = v;
 
@@ -240,12 +223,12 @@ fn triangle_impl(
     }
 
     // General path: textured and/or gouraud-interpolated triangles.
-    if let (Some(tex), Some(gamma)) = (texture, lcd_gamma) {
+    if let (Some(tex), Some(curves)) = (texture, curves) {
+        // Glyph quads have one colour. Only a mesh built by hand interpolates here.
+        let direct = curves.direct();
         let uniform_color = v[0].color == v[1].color && v[1].color == v[2].color;
-        let [u_sr, u_sg, u_sb, u_ca] = v[0].color.to_srgba_unmultiplied();
-        let u_s_lin_r = gamma.linear_u16(u_sr);
-        let u_s_lin_g = gamma.linear_u16(u_sg);
-        let u_s_lin_b = gamma.linear_u16(u_sb);
+        let [r, g, b, opacity] = v[0].color.to_srgba_unmultiplied();
+        let uniform = uniform_color.then(|| (curves.for_color([r, g, b]), opacity));
 
         for y in bounds.min_y..bounds.max_y {
             let span = row_span(row_w, step_x, bounds);
@@ -269,51 +252,31 @@ fn triangle_impl(
                 let u = v[0].u * l0 + v[1].u * l1 + v[2].u * l2;
                 let vv = v[0].v * l0 + v[1].v * l1 + v[2].v * l2;
 
+                let mut src = interpolated_vertex_color(&v, l0, l1, l2);
+                let straight = || {
+                    let [r, g, b, a] = src.map(|c| round_to_u8(c) as u8);
+                    let [r, g, b, a] =
+                        Color32::from_rgba_premultiplied(r, g, b, a).to_srgba_unmultiplied();
+                    ([r, g, b], a)
+                };
                 match tex.sample_lcd_or_ordinary(u, vv) {
-                    LcdAtlasSample::LcdCoverage(cov) => {
-                        if cov > 0
-                            && let Some(dst) = row.get_mut(x)
-                        {
-                            let (sr, sg, sb, ca, s_lin_r, s_lin_g, s_lin_b) = if uniform_color {
-                                (u_sr, u_sg, u_sb, u_ca, u_s_lin_r, u_s_lin_g, u_s_lin_b)
+                    LcdAtlasSample::LcdCoverage(0) => {}
+                    LcdAtlasSample::LcdCoverage(coverage) => {
+                        if let Some(dst) = row.get_mut(x) {
+                            let coverage = [coverage; 3];
+                            *dst = if let Some((color, opacity)) = uniform {
+                                color.blend_lcd(coverage, opacity, *dst)
                             } else {
-                                let premul = interpolated_vertex_color(&v, l0, l1, l2);
-                                let c = Color32::from_rgba_premultiplied(
-                                    round_to_u8(premul[0]) as u8,
-                                    round_to_u8(premul[1]) as u8,
-                                    round_to_u8(premul[2]) as u8,
-                                    round_to_u8(premul[3]) as u8,
-                                );
-                                let [sr, sg, sb, ca] = c.to_srgba_unmultiplied();
-                                (
-                                    sr,
-                                    sg,
-                                    sb,
-                                    ca,
-                                    gamma.linear_u16(sr),
-                                    gamma.linear_u16(sg),
-                                    gamma.linear_u16(sb),
-                                )
+                                let (rgb, opacity) = straight();
+                                direct.blend_lcd(rgb, coverage, opacity, *dst)
                             };
-                            if ca > 0 {
-                                let d = *dst;
-                                let dr = ((d >> 16) & 0xff) as u8;
-                                let dg = ((d >> 8) & 0xff) as u8;
-                                let db = (d & 0xff) as u8;
-                                let r = gamma.blend_channel_alpha_fast(s_lin_r, sr, dr, cov, ca);
-                                let g = gamma.blend_channel_alpha_fast(s_lin_g, sg, dg, cov, ca);
-                                let b = gamma.blend_channel_alpha_fast(s_lin_b, sb, db, cov, ca);
-                                *dst = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-                            }
                         }
                     }
                     LcdAtlasSample::Ordinary(texel) => {
-                        let mut src = interpolated_vertex_color(&v, l0, l1, l2);
-                        let texel = match gray {
-                            Some(curves) => {
-                                crate::gray::apply(curves.lut_for_premultiplied_f32(src), texel)
-                            }
-                            None => texel,
+                        let texel = if let Some((color, _)) = uniform {
+                            color.correct_gray(texel)
+                        } else {
+                            direct.correct_gray(straight().0, texel)
                         };
                         let t = texel.to_array();
                         if t[3] > 0
@@ -366,7 +329,7 @@ fn triangle_impl(
             let l1 = w[1] as f32 * inv_area;
             let l2 = 1.0 - l0 - l1;
 
-            let src = shade(&v, l0, l1, l2, texture, gray);
+            let src = shade(&v, l0, l1, l2, texture);
             if src[3] > 0.0
                 && let Some(dst) = row.get_mut(x)
             {
@@ -414,25 +377,13 @@ fn interpolated_vertex_color(v: &[ScreenVertex; 3], l0: f32, l1: f32, l2: f32) -
 /// it bit-for-bit; the integer and SIMD fast paths come later, guarded by the parity test
 /// this enables.
 #[inline]
-fn shade(
-    v: &[ScreenVertex; 3],
-    l0: f32,
-    l1: f32,
-    l2: f32,
-    texture: Option<&Texture>,
-    gray: Option<&GrayTextCurves>,
-) -> [f32; 4] {
+fn shade(v: &[ScreenVertex; 3], l0: f32, l1: f32, l2: f32, texture: Option<&Texture>) -> [f32; 4] {
     let mut out = interpolated_vertex_color(v, l0, l1, l2);
 
     if let Some(tex) = texture {
         let u = v[0].u * l0 + v[1].u * l1 + v[2].u * l2;
         let vv = v[0].v * l0 + v[1].v * l1 + v[2].v * l2;
-        let texel = tex.sample(u, vv);
-        let texel = match gray {
-            Some(curves) => crate::gray::apply(curves.lut_for_premultiplied_f32(out), texel),
-            None => texel,
-        }
-        .to_array();
+        let texel = tex.sample(u, vv).to_array();
         for i in 0..4 {
             out[i] = out[i] * texel[i] as f32 * (1.0 / 255.0);
         }
@@ -860,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn triangle_gray_lcd_applies_text_gamma_to_lcd_texels_and_leaves_color_glyphs_ordinary() {
+    fn transformed_text_gets_the_alpha_correction_and_color_glyphs_do_not() {
         use epaint::textures::TextureOptions;
 
         let lcd_tex = Texture {
@@ -899,33 +850,26 @@ mod tests {
             },
         ];
 
-        let gamma = TextGamma::new(1.8, 0.5);
+        let mut curves = TextCurves::default();
         let mut lcd_buf = vec![pack_rgb(0x19, 0x19, 0x19); 16];
         let mut lcd_target = Target::new(&mut lcd_buf, 4, 4).unwrap();
-        triangle_gray_lcd(
-            &mut lcd_target,
-            full_clip(4, 4),
-            tri,
-            Some(&lcd_tex),
-            &gamma,
-            None,
-        );
-        let expected_channel = gamma.blend_channel(255, 0x19, 128);
+        triangle_text(&mut lcd_target, full_clip(4, 4), tri, &lcd_tex, &mut curves);
+        let page = pack_rgb(0x19, 0x19, 0x19);
+        let white = curves.for_color([255; 3]);
         assert_eq!(
             lcd_buf[0],
-            pack_rgb(expected_channel, expected_channel, expected_channel),
-            "transformed LCD triangle must blend mean coverage through TextGamma"
+            white.blend_lcd([128; 3], 255, page),
+            "transformed LCD text must weigh as much as upright text"
         );
 
         let mut color_buf = vec![pack_rgb(0x19, 0x19, 0x19); 16];
         let mut color_target = Target::new(&mut color_buf, 4, 4).unwrap();
-        triangle_gray_lcd(
+        triangle_text(
             &mut color_target,
             full_clip(4, 4),
             tri,
-            Some(&color_tex),
-            &gamma,
-            None,
+            &color_tex,
+            &mut curves,
         );
         assert_eq!(
             color_buf[0],

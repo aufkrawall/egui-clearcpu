@@ -1,5 +1,20 @@
 # Recent Log
 
+## 2026-12-24 - text matches DirectWrite
+
+- The old blend was fitted by eye, and the GPU needed an announced background for it. Microsoft has
+  published the real formula in Windows Terminal. It replaces both the LCD blend and the grayscale
+  exponents.
+- Checked against Direct2D with TaskMan's options and Segoe UI Variable, 11-31 px at 80-300 %, both
+  themes, 308 cases: 6-23 of 255 RMS, and 0.98-1.03 of its ink. Before, 24-56 and 0.98-1.19.
+- Checked against FreeType with cairo, Adwaita Sans, 84 cases: 1-6 RMS where cairo's baseline is on a
+  whole pixel. Elsewhere cairo shifts the text vertically by a quarter or half pixel. The fork does
+  not, so 20-58 are left.
+- With the right blend and positions, `vello_cpu`'s curve tolerance made up a quarter of the RMS error
+  that was left in LCD text and half of it in grayscale text.
+- Tried without gain: skrifa's newer ClearType scaler, the LCD hinting mode for grayscale text.
+- Not measured: other GPUs than NVIDIA, a real Linux desktop, macOS.
+
 ## 2026-12-24 - faster shaders, preparing a hidden window (0.38.1-clearcpu.4)
 
 - Time to show a window after 10 s in the background (D3D12): device 44 to 90 ms, pipelines 120 to

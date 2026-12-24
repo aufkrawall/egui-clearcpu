@@ -16,33 +16,19 @@ struct Locals {
     /// See also https://github.com/emilk/egui/issues/5295
     predictable_texture_filtering: u32,
 
-    /// 0 = off, 1 = RGB stripes, 2 = BGR stripes. Used only by egui_lcd.wgsl.
+    /// CLEARCPU (#15): 0 = off, 1 = RGB stripes, 2 = BGR stripes. Only for egui_lcd.wgsl.
     subpixel_order: u32,
 
-    /// Enhanced-contrast coverage weight for LCD text.
-    subpixel_contrast: f32,
+    /// CLEARCPU (#21): the parameters of `epaint::text::GlyphBlend`.
+    text_contrast: f32,
 
-    /// Blend-space gamma for LCD text weight compensation on non-sRGB targets.
-    subpixel_gamma: f32,
+    /// Less than 0 if the atlas already holds final alpha for grayscale text.
+    text_grayscale_contrast: f32,
 
-    /// Expected sRGB background luminance in 0..=1 (`TextOptions::text_background_luma`), or
-    /// < 0.0 when unknown. Calibrates the fixed-function LCD blend and decides grayscale
-    /// text polarity.
-    subpixel_bg_luma: f32,
-
-    /// CLEARCPU: render-time grayscale glyph exponents for raw-coverage atlases
-    /// (`FontColorTransferFunction::PolarityGamma`); 0 when the atlas holds final alpha.
-    gray_text_gamma_light: f32,
-    gray_text_gamma_dark: f32,
-
-    /// 1 while the bound texture is the managed font atlas (the font-atlas uniform bind
-    /// group), 0 for every other texture.
+    /// 1 while the bound texture is the font atlas, 0 for every other texture.
     font_atlas: u32,
 
-    /// Expected luminance under opposite-polarity text (`TextOptions::
-    /// text_inverse_background_luma`), or < 0.0 when unknown. Moves the polarity split and
-    /// calibrates the LCD blend for that text.
-    subpixel_inverse_bg_luma: f32,
+    text_gamma_ratios: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> r_locals: Locals;
 
@@ -204,46 +190,42 @@ fn sample_texture(in: VertexOutput) -> vec4<f32> {
     }
 }
 
-// CLEARCPU: render-time grayscale glyph weight for raw-coverage atlases
-// (`FontColorTransferFunction::PolarityGamma`). Premultiplied white coverage `(c, c, c, c)`
-// from the managed font atlas becomes `(a, a, a, a)` with `a = c^e`: `e` is the light-text
-// exponent for text brighter than the expected background and the dark-text exponent
-// otherwise (`epaint::text_is_light`). `egui_software`'s `gray` module applies the same rule
-// through two LUTs; anything that is not white coverage passes through untouched.
-// CLEARCPU: the text luma above which text counts as light-on-dark
-// (`epaint::polarity_split`): the midpoint of the page and inverse surface when both are
-// known, the page alone when only it is, 0.5 when neither is.
-fn polarity_split(bg_luma: f32, inverse_bg_luma: f32) -> f32 {
-    if bg_luma < 0.0 {
-        return 0.5;
+// CLEARCPU (#21): alpha for glyph coverage, corrected for the text colour like DirectWrite does.
+// `epaint::text::GlyphBlend` explains the formula and names its source.
+
+fn straight_text_color(color: vec4<f32>) -> vec3<f32> {
+    if color.a <= 0.0 {
+        return vec3<f32>(0.0);
     }
-    if inverse_bg_luma < 0.0 {
-        return min(bg_luma, 1.0);
-    }
-    return 0.5 * (min(bg_luma, 1.0) + min(inverse_bg_luma, 1.0));
+    return clamp(color.rgb / color.a, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn text_contrast_for(contrast: f32, text: vec3<f32>) -> f32 {
+    return contrast * clamp(3.0 - 4.0 * dot(text, vec3<f32>(0.30, 0.59, 0.11)), 0.0, 1.0);
+}
+
+/// `f` is the channel of the text colour that each coverage belongs to.
+fn corrected_text_alpha(coverage: vec3<f32>, k: f32, f: vec3<f32>) -> vec3<f32> {
+    let a = coverage * (k + 1.0) / (coverage * k + 1.0);
+    let g = r_locals.text_gamma_ratios;
+    let alpha = a + a * (1.0 - a) * ((g.x * f + g.y) * a + (g.z * f + g.w));
+    return clamp(alpha, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+/// Turn raw grayscale coverage `(c, c, c, c)` from the font atlas into alpha. Any other texel
+/// is returned unchanged.
 fn gray_text_texel(tex: vec4<f32>, color: vec4<f32>) -> vec4<f32> {
-    if r_locals.font_atlas == 0u || r_locals.gray_text_gamma_light <= 0.0 {
+    if r_locals.font_atlas == 0u || r_locals.text_grayscale_contrast < 0.0 {
         return tex;
     }
     let c = tex.a;
     if c <= 0.0 || c >= 1.0 || any(abs(tex.rgb - vec3<f32>(c)) > vec3<f32>(0.5 / 255.0)) {
         return tex;
     }
-    let straight = select(
-        vec3<f32>(0.0),
-        clamp(color.rgb / max(color.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
-        color.a > 0.0,
-    );
-    let luma = dot(straight, vec3<f32>(0.299, 0.587, 0.114));
-    let split = polarity_split(r_locals.subpixel_bg_luma, r_locals.subpixel_inverse_bg_luma);
-    let e = select(
-        r_locals.gray_text_gamma_dark,
-        r_locals.gray_text_gamma_light,
-        luma > split,
-    );
-    return vec4<f32>(pow(c, e));
+    let text = straight_text_color(color);
+    let k = text_contrast_for(r_locals.text_grayscale_contrast, text);
+    let f = dot(text, vec3<f32>(0.25, 0.5, 0.25));
+    return vec4<f32>(corrected_text_alpha(vec3<f32>(c), k, vec3<f32>(f)).x);
 }
 
 @fragment

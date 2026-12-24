@@ -86,8 +86,8 @@ upstream's rasterizer, with the modes/filter/filtering math in the new `subpixel
 | File | Nature |
 | --- | --- |
 | `crates/epaint/src/text/subpixel.rs` | **new** — `SubpixelMode`, LCD filters and coverage filtering |
-| `crates/epaint/src/text/font_face.rs` | **edit** — `rasterize_subpixel`: 3x horizontal fill, one-pixel bounds expansion, RGB filtering, explicit zero-alpha LCD tag (`lcd_texel`); `lcd_aware_hinting_target` upgrades `SmoothMode::Lcd` hinting when `subpixel` is enabled, for instruction-hinted fonts only (under the autohinter LCD mode would drop horizontal hinting) |
-| `crates/epaint/src/text/mod.rs` | **edit** — `subpixel`, `lcd_filter`, `cleartype_level`, `text_gamma`, `text_contrast`, `text_background_luma`, `text_inverse_background_luma` |
+| `crates/epaint/src/text/font_face.rs` | **edit** — `rasterize_subpixel`: 3x horizontal fill, one-pixel bounds expansion, RGB filtering, explicit zero-alpha LCD tag (`lcd_texel`); `lcd_aware_hinting_target` upgrades `SmoothMode::Lcd` hinting when `subpixel` is enabled, for instruction-hinted fonts only (under the autohinter LCD mode would drop horizontal hinting); `flatten_curves`, because `vello_cpu`'s own lines are up to a quarter pixel off |
+| `crates/epaint/src/text/mod.rs` | **edit** — `subpixel`, `lcd_filter`, `cleartype_level`, `text_gamma`, `text_contrast`, `text_grayscale_contrast` |
 | `crates/epaint/src/lib.rs` | **edit** — re-exports `LcdFilter` and `SubpixelMode` |
 | `crates/epaint/src/text/glyph_atlas.rs` | **edit** — caps the atlas width at 2048 texels, so its first rows do not take several megabytes; LCD glyphs skip the coverage transfer function |
 | `crates/egui/src/style/visuals.rs` | **edit** — the style editor destructures the new `TextOptions` fields |
@@ -95,11 +95,10 @@ upstream's rasterizer, with the modes/filter/filtering math in the new `subpixel
 The rasterizer branch is still shaped so grayscale stays isolated:
 
 ```rust
-if opts.subpixel.is_off() {
-    // ...byte-identical upstream body...
-} else {
-    self.rasterize_subpixel(/* ... */)
+if !options.subpixel.is_off() {
+    return rasterize_subpixel(/* ... */);
 }
+// ...byte-identical upstream body, with exact curves under `AtBlend` (#21)...
 ```
 
 so the conflict, when it comes, is one block and not a merge of two rasterizers. Every
@@ -276,7 +275,7 @@ Plain oversight-style accessors, plausibly upstreamable. **Coverage:** exercised
 | --- | --- | --- |
 | `crates/egui_software/src/damage.rs` | **new** — `DamageTracker`, `DamageStats`, 64×64 tile hashing, disjoint rect merging (`merge_dirty_tiles`), conservative per-shape pixel bounds, ABA-safe `Arc<Galley>` retention, content-hashed `Mesh`es | avoids clearing, rasterizing, and presenting all 3.6M pixels on hover changes or periodic ticks when only a small region changed, and skips painting/presenting completely when zero tiles changed |
 | `crates/egui_software/src/texture.rs` | per-texture monotonic `generation` counter (bumped on full upload, on any partial update of a non-atlas texture, on an atlas partial update that rewrites texels which already hold content, and on free) | ensures texture replacements/icon loads invalidate affected tiles; the extra atlas rule catches epaint's slot reuse (its overflow path restarts the cursor inside the atlas and overwrites live cells), while a fresh glyph slot still costs nothing because filling empty space never bumps |
-| `crates/egui_software/src/gamma.rs` | `TextGamma::gamma()` and `TextGamma::contrast()` getters | included in the frame damage key |
+| `crates/egui_software/src/curves.rs` | `TextCurves::key()` | included in the frame damage key |
 | `crates/egui_software/src/lib.rs` | `Painter::paint_shapes_damaged`, `paint_with_scissor`, shared `paint_flat_shapes_in_rects` | clears and repaints only disjoint dirty rects with strict per-rect scissor clipping across fast rects, text + underlines, and tessellated batches |
 | `crates/eframe/src/native/software_integration.rs` | uses `paint_shapes_damaged`, forces full paint/present when `!has_presented_once \|\| !presented_while_visible \|\| buffer.age() != 1` where `age()` is `softbuffer::Buffer::age()` on X11/Wayland and the DIB's presented flag on Win32, re-presents immediately once `post_rendering` reveals the initially hidden window, skips `present` when 0 tiles are dirty, calls `present_with_damage` for partial updates, records `SoftwareFrameStats` | eliminates full-window `BitBlt`s when idle or partially damaged while preventing white unblitted tiles on startup/tray-restore/un-occlude |
 | `crates/eframe/src/lib.rs`, `src/native/mod.rs` | `SoftwareFrameStats`, `software_frame_stats_take()` (stubbed when `software` feature is off) | exposes pass/paint/present timings and tile-damage counts for an app's own diagnostics |
@@ -299,8 +298,8 @@ incremental path safe behind a ring needs a damage cache per buffer slot, not a 
 one.
 
 The frame key covers every tessellation option that changes pixels for unmodified shapes:
-target size, `pixels_per_point`, clear colour, text mode, sub-pixel mode, gamma and
-contrast, `round_rects_to_pixels`, `round_text_to_pixels`, `round_line_segments_to_pixels`,
+target size, `pixels_per_point`, clear colour, text mode, sub-pixel mode, the text's
+alpha correction, `round_rects_to_pixels`, `round_text_to_pixels`, `round_line_segments_to_pixels`,
 `coarse_tessellation_culling`, `feathering`, `feathering_size_in_pixels`,
 `prerasterized_discs`, `bezier_tolerance`, `epsilon` and the font atlas size. The `debug_*`
 toggles are the deliberate exception: they change the shapes that get emitted, which the
@@ -309,7 +308,7 @@ as a stale region.
 
 `Shape::Circle` is hashed together with the font atlas even though the shape names no
 texture: a small filled circle can be tessellated through a prerasterized disc that lives in
-that atlas. The atlas size and gamma/contrast already implied it; the hash now states it.
+that atlas. The atlas size and the text options already implied it; the hash now states it.
 
 ### 13. `eframe` + `egui-winit` + `egui-wgpu`: window-reliability hardening
 
@@ -353,20 +352,21 @@ feature, the ordinary pipeline remains selected.
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/egui-wgpu/src/egui_lcd.wgsl` | **new** — dual-source fragment outputs, per-channel coverage blend, RGB/BGR swap, contrast curve, background-luminance (`subpixel_bg_luma`) calibrated blend inverse matching CPU `TextGamma` on both gamma (`Unorm`) and sRGB (`linear_framebuffer`) surfaces (with polarity-only fallback when `subpixel_bg_luma < 0`), no dithering on LCD coverage edges (covered-only dithering retained on the ordinary fallback branch), one-texel-per-pixel derivative/center test | A fixed-function GPU needs source color and per-channel source alpha separately; background-calibrated blend weights solve `target = (s^g * a + d^g * (1 - a))^(1/g)` against real non-black/non-white surfaces (Dark `#191919`/`#2b2b2b`, Light `#f3f3f3`) and convert cleanly to sRGB linear weights, matching CPU `TextGamma` within ~1–2 LSB without dithering sparkle |
-| `crates/egui-wgpu/src/renderer.rs`, `renderer/lcd_text.rs` (**new**) | second optional pipeline; `ONE / ONE_MINUS_SRC1`; managed-atlas sub-pixel state; pipeline selection only for `TextureId::default()` with non-white UVs; 48-byte order/contrast/gamma/background/inverse-background/grayscale-curve uniform (`Locals`), duplicated into a font-atlas bind group (`font_atlas = 1`, see #21); Naga validation and 250 ms-bounded Validation/Internal/OutOfMemory error scopes; an LCD atlas uploaded to a renderer that has no LCD pipeline is converted on the fly to mean-coverage premultiplied gray (`atlas_upload_needs_grayscale`, `lcd_texel_as_grayscale`, one `warn!` per renderer) | Keep non-font textures, all-white solid geometry, color glyphs and unsupported devices on the byte-identical ordinary path, never advertise a pipeline that failed validation, and degrade instead of corrupting: the pipeline is decided from a prediction the backend can still reject, and the ordinary premultiplied blend would draw the atlas's zero alpha as invisible text on a dark background and additive text on a light one |
+| `crates/egui-wgpu/src/egui_lcd.wgsl` | **new** — dual-source fragment outputs, per-channel alpha, RGB/BGR swap, conversion of the alpha for sRGB (`linear_framebuffer`) surfaces, no dithering on LCD coverage edges (kept on the ordinary branch), one-texel-per-pixel derivative/center test | A fixed-function GPU needs source color and per-channel source alpha separately; the alpha correction (#21) depends on the text color only, so it is exact on every background |
+| `crates/egui-wgpu/src/renderer.rs`, `renderer/lcd_text.rs` (**new**) | second optional pipeline; `ONE / ONE_MINUS_SRC1`; managed-atlas sub-pixel state; pipeline selection only for `TextureId::default()` with non-white UVs; 48-byte uniform (`Locals`) with the stripe order and the parameters of `GlyphBlend`, duplicated into a font-atlas bind group (`font_atlas = 1`, see #21); Naga validation and 250 ms-bounded Validation/Internal/OutOfMemory error scopes; an LCD atlas uploaded to a renderer that has no LCD pipeline is converted on the fly to mean-coverage premultiplied gray (`atlas_upload_needs_grayscale`, `lcd_texel_as_grayscale`, one `warn!` per renderer) | Keep non-font textures, all-white solid geometry, color glyphs and unsupported devices on the byte-identical ordinary path, never advertise a pipeline that failed validation, and degrade instead of corrupting: the pipeline is decided from a prediction the backend can still reject, and the ordinary premultiplied blend would draw the atlas's zero alpha as invisible text on a dark background and additive text on a light one |
 | `crates/egui-wgpu/src/setup.rs` | request `DUAL_SOURCE_BLENDING` as `adapter.features() & DUAL_SOURCE_BLENDING` | Request only what the selected adapter advertises; never make device creation fail for an unsupported adapter |
-| `crates/egui-wgpu/src/winit.rs` | publish the atlas's whole `TextOptions` (`Renderer::set_text_options`) to the renderer each frame; expose whether the LCD pipeline exists | The renderer needs the atlas order, gamma, weight, and expected theme background luminance without guessing from draw colors |
-| `crates/egui_software/src/{gamma.rs,raster.rs,texture.rs,text.rs,lib.rs}` | transformed glyph triangles convert LCD texels to mean grayscale before filtering and blend through `TextGamma`; translucent direct blits apply enhanced contrast before opacity scaling (`blend_channel_alpha_fast`); direct blits choose LCD vs ordinary blending per texel | Rotated/scaled/italic software text must not smear color fringes while keeping the same perceptual weight as upright LCD text and `egui_lcd.wgsl`, translucent solid interiors must not be contrast-boosted, and mixed grayscale/color glyphs must keep their normal blend |
-| `crates/egui_kittest/tests/subpixel_text.rs` | **new, manual** — ignored GPU color/BGR/transform/contrast/sampling/dithering/sRGB coverage plus CPU-vs-GPU (`Unorm` & `sRGB`, `1.0`/`1.5` `ppp`, predictable & hardware-dithered, upright/translucent/italic, across available D3D12/Vulkan adapters) Dark/Light surface parity test; requires `CLEARCPU_RUN_GPU_TESTS=1` and a suitable adapter | Detect shader/pipeline regressions and CPU/GPU blend drift on real dual-source hardware without claiming portable CI coverage or reporting a missing-adapter skip as a pass |
+| `crates/egui-wgpu/src/winit.rs` | publish the atlas's whole `TextOptions` (`Renderer::set_text_options`) to the renderer each frame; expose whether the LCD pipeline exists | The renderer needs the atlas's stripe order and the text parameters |
+| `crates/egui_software/src/{raster.rs,texture.rs,text.rs,lib.rs}` | transformed glyph triangles convert LCD texels to mean coverage before filtering and correct its alpha like upright text; opacity scales the alpha after the correction; direct blits choose LCD vs ordinary blending per texel | Rotated/scaled/italic software text must not smear color fringes while keeping the same weight as upright LCD text and `egui_lcd.wgsl`, solid interiors of translucent text must not change with the contrast, and mixed grayscale/color glyphs must keep their normal blend |
+| `crates/egui_kittest/tests/subpixel_text.rs` | **new, manual** — ignored GPU color/BGR/transform/contrast/sampling/dithering/sRGB coverage plus CPU-vs-GPU (`Unorm` & `sRGB`, 1.0-2.0 `ppp`, predictable & hardware-dithered, upright/translucent/italic, across available D3D12/Vulkan adapters) Dark/Light surface parity test; requires `CLEARCPU_RUN_GPU_TESTS=1` and a suitable adapter | Detect shader/pipeline regressions and CPU/GPU blend drift on real dual-source hardware without claiming portable CI coverage or reporting a missing-adapter skip as a pass |
 
-The GPU path carries `TextOptions::text_gamma`, `text_contrast`, `text_background_luma`, `text_inverse_background_luma` and the RGB/BGR order through the `Locals` uniform. `calibrated_lcd_blend_weights` splits text polarity like the grayscale curve (`polarity_split`), assumes text of the theme's polarity sits on the page and the rest on the inverse surface (or the pure black/white endpoint when unknown), and solves the fixed-function blend weight that lands on CPU `TextGamma` against that surface, on `Unorm` and sRGB targets alike. It is exact only on the assumed surface; the hardware suite measures a mean of ~1 LSB with isolated pixels up to 7-8 LSB where glyph quads overlap or italics are sheared. The software path keeps its full destination-aware gamma/contrast model.
+On `Unorm` surfaces the GPU matches the CPU to within 3 of 255. An sRGB surface blends in linear
+space, so `alpha_for_linear_blending` converts the alpha for an assumed page behind the text
+(luminance 0.13 or 0.96, by the text's own luma).
 
 **Coverage:** `egui-wgpu` unit tests cover feature detection/request, full/partial atlas
-state transitions, default-texture/non-white-UV selection, transform mapping, order/contrast
-fields, the 48-byte uniform layout, a Rust model of the calibration against `TextGamma`
-(an algorithm check -- Naga validates the WGSL but cannot run it), and Naga parse+validation
-of both LCD fragment entry points. `egui_software` covers neutral contrast, tinted/full/zero coverage, mixed-atlas
+state transitions, default-texture/non-white-UV selection, transform mapping, the stripe order,
+the 48-byte uniform layout, and Naga parse+validation of both LCD fragment entry points (Naga
+cannot run them). `egui_software` covers contrast, tinted/full/zero coverage, mixed-atlas
 per-texel direct blits, and transformed grayscale conversion. The `egui_kittest` suite is
 ignored/manual and is not part of the shipped fork gate:
 
@@ -478,30 +478,32 @@ presented buffer to equal a full repaint bit for bit. The 2-buffer test also
 requires the steady-state frames to be partial. Measured (headless sway, 4K at 1.5×):
 idle Processes page UI thread 1.4 % → 0.3 %, scripted scroll 45 % → 29 %.
 
-### 21. Render-time grayscale glyph weight (all renderers)
+### 21. Alpha correction for glyph coverage (all renderers)
 
-A coverage-to-alpha curve baked into the shared atlas serves one text polarity: the curve
-that keeps dark-on-light text from looking fat thins a white label on a dark toast. With
-`FontColorTransferFunction::PolarityGamma { light_text, dark_text }` the atlas stores raw
-coverage and each renderer applies `alpha = coverage^e` per draw, `e` chosen by the text
-colour's luma against `epaint::polarity_split(text_background_luma,
-text_inverse_background_luma)`. A renderer that does not know the variant draws raw coverage.
+How heavy text looks depends on its color. `epaint::text::GlyphBlend` corrects coverage with the
+formula of DirectWrite, which Microsoft published in Windows Terminal under the MIT license. LCD text
+always uses it. Grayscale text uses it with `FontColorTransferFunction::AtBlend`: the atlas then
+stores raw coverage, because all text colors share it. A renderer that does not know the variant
+draws raw coverage. With the variant off, grayscale output is byte-identical to upstream.
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/epaint/src/image.rs`, `crates/epaint/src/lib.rs` | `PolarityGamma` variant (atlas keeps raw coverage), `render_time_exponents`, `polarity_exponent`; `polarity_split` and `text_is_light` as the one polarity rule | One definition every renderer implements |
+| `crates/epaint/src/text/glyph_blend.rs` | **new** — `GlyphBlend`, the formula and its parameters | One definition; the shaders implement the same steps |
+| `crates/epaint/src/image.rs` | `AtBlend` variant | |
+| `crates/epaint/src/text/{mod.rs,font_face.rs}` | `text_grayscale_contrast`; exact curves (`flatten_curves`) under `AtBlend` | Windows has a separate contrast for grayscale text |
 | `crates/egui/src/style/visuals.rs` | destructures the new `TextOptions` field | exhaustive pattern |
-| `crates/egui_software/src/{gray.rs,text.rs,raster.rs,lib.rs,damage.rs}` | **new** `GrayTextCurves` (two LUTs + split); the glyph blitter picks the LUT per quad colour, the font-atlas triangle path (`triangle_font`, and the ordinary-texel arm of `triangle_gray_lcd`) per interpolated colour; `Painter::set_text_options`; the curve is keyed in `FrameKey` | Blit and triangle paths stay in agreement (`tests/text.rs`), a curve change repaints |
-| `crates/egui-wgpu/src/{egui.wgsl,egui_lcd.wgsl,renderer.rs}` | `gray_text_texel` in `fs_main_*` and in the LCD shader's ordinary-texel branch; the font atlas is drawn with a second uniform bind group whose `font_atlas` flag is 1 (no extra pipeline) | The shader must tell glyph coverage from user textures; a third pipeline would cost startup compile time |
-| `crates/egui_glow/src/{painter.rs,shader/fragment.glsl}` | `u_gray_text` uniform set per mesh (enabled only for `TextureId::default()`), `Painter::set_text_options` | The diagnostic GL fallback draws the same weight |
+| `crates/egui_software/src/{curves.rs,text.rs,raster.rs,lib.rs,damage.rs}` | **new** `TextCurves`: tables for the last 16 text colors, and direct evaluation for interpolated colors; `Painter::set_text_options`; the parameters are part of `FrameKey` | Blit and triangle paths stay in agreement (`tests/text.rs`), a new parameter repaints |
+| `crates/egui-wgpu/src/{egui.wgsl,egui_lcd.wgsl,renderer.rs}` | `corrected_text_alpha`, used by the LCD shader and by `gray_text_texel` in `fs_main_*`; the font atlas is drawn with a second uniform bind group whose `font_atlas` flag is 1 (no extra pipeline) | The shader must tell glyph coverage from user textures; a third pipeline would cost startup compile time |
+| `crates/egui_glow/src/{painter.rs,shader/fragment.glsl}` | the same formula for grayscale text, set per mesh (only for `TextureId::default()`), `Painter::set_text_options` | OpenGL draws the same weight |
 | `crates/eframe/src/native/{software_integration,glow_integration}.rs` | publish the atlas's `TextOptions` to the painter before painting | |
-| `crates/egui_kittest/{src/wgpu.rs,tests/subpixel_text.rs}` | `set_text_options`; the parity suite adds grayscale and inverse-surface (toast) cases, the system UI font with TaskMan's `Sharp` hinting, 1.25x and 2x, one device per backend, per-case measured output, upright/italic bounds, `CLEARCPU_PARITY_DUMP=<dir>` for failing frames | Hardware evidence for the shader paths, with bounds taken from measurements |
+| `crates/egui_kittest/{src/wgpu.rs,tests/subpixel_text.rs}` | `set_text_options`; CPU-vs-GPU parity of LCD and grayscale text, light and dark, corrected and plain, with a bundled and a system font at 1.0-2.0 `ppp`, on every backend; `CLEARCPU_PARITY_DUMP=<dir>` keeps failing frames | Hardware evidence for the shader paths, with bounds taken from measurements |
 
-**Coverage:** `egui_software` unit tests for the LUTs, polarity and the damage key;
-`tests/text.rs` `identical_with_the_render_time_grayscale_curve`; `egui-wgpu` uniform layout
-and Naga validation; the manual hardware suite (grayscale on `Unorm`: max 3 LSB, mean
-<= 0.57; on sRGB targets the stock ordinary pipeline blends in linear space for every fill,
-so grayscale text there is reported but not bounded -- TaskMan always selects `Unorm`).
+**Coverage:** `epaint` tests the formula against values measured from Direct2D, and the coverage of
+round glyphs against an eight times larger one. `egui_software` covers the tables, the cache and the
+damage key; `tests/text.rs` `identical_with_the_grayscale_alpha_correction`; `egui-wgpu` uniform
+layout and Naga validation; the manual hardware suite. On sRGB targets the ordinary pipeline blends
+every fill in linear space, so grayscale text there is reported but not bounded. The Glow shader has
+only been compiled, not compared.
 
 ### 22. `eframe` + `egui-wgpu`: frame pacing on X11, deferred live resize, hidden Wayland start
 

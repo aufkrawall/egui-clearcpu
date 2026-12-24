@@ -23,53 +23,6 @@ pub(super) fn subpixel_text_supported(features: wgpu::Features, shader_valid: bo
     supports_subpixel_features(features) && shader_valid
 }
 
-pub(super) fn normalized_contrast(contrast: f32) -> f32 {
-    if contrast.is_finite() {
-        contrast.clamp(0.0, 1.0)
-    } else {
-        0.5
-    }
-}
-
-pub(super) fn normalized_gamma(gamma: f32) -> f32 {
-    if gamma.is_finite() {
-        gamma.clamp(1.0, 3.0)
-    } else {
-        1.8
-    }
-}
-
-pub(super) fn normalized_bg_luma(bg_luma: f32) -> f32 {
-    if bg_luma.is_finite() && bg_luma >= 0.0 {
-        bg_luma.clamp(0.0, 1.0)
-    } else {
-        -1.0
-    }
-}
-
-/// Reference CPU formula for the contrast curve implemented by `egui_lcd.wgsl`.
-#[cfg(test)]
-fn enhanced_lcd_coverage(coverage: f32, contrast: f32) -> f32 {
-    let coverage = coverage.clamp(0.0, 1.0);
-    let contrast = normalized_contrast(contrast);
-    (coverage * (1.0 + contrast * (1.0 - coverage))).clamp(0.0, 1.0)
-}
-
-/// Reference CPU formula for the foreground-luminance gamma compensation in `egui_lcd.wgsl`.
-#[cfg(test)]
-fn gamma_adjusted_lcd_coverage(coverage: f32, lum: f32, gamma: f32) -> f32 {
-    let g = normalized_gamma(gamma);
-    if g <= 1.0001 {
-        return coverage.clamp(0.0, 1.0);
-    }
-    let inv_g = 1.0 / g;
-    let c = coverage.clamp(0.0, 1.0);
-    let lum = lum.clamp(0.0, 1.0);
-    let c_dark = c.powf(inv_g);
-    let c_light = 1.0 - (1.0 - c).powf(inv_g);
-    c_light + (c_dark - c_light) * lum
-}
-
 pub(super) fn lcd_shader_source() -> String {
     format!(
         "enable dual_source_blending;\n{}{}",
@@ -285,11 +238,9 @@ fn texel_mapping_is_one_to_one(
 #[cfg(test)]
 mod tests {
     use super::{
-        super::UniformBuffer, enhanced_lcd_coverage, font_subpixel_after,
-        gamma_adjusted_lcd_coverage, lcd_shader_source, lcd_shader_validation, normalized_bg_luma,
-        normalized_contrast, normalized_gamma, subpixel_order_code, subpixel_text_supported,
-        supports_subpixel_features, texel_mapping_is_one_to_one, use_lcd_pipeline,
-        validate_lcd_shader_source,
+        super::UniformBuffer, font_subpixel_after, lcd_shader_source, lcd_shader_validation,
+        subpixel_order_code, subpixel_text_supported, supports_subpixel_features,
+        texel_mapping_is_one_to_one, use_lcd_pipeline, validate_lcd_shader_source,
     };
     use epaint::{Color32, ColorImage, ImageDelta, textures::TextureOptions};
 
@@ -497,51 +448,11 @@ mod tests {
     }
 
     #[test]
-    fn rgb_bgr_and_contrast_are_carried_as_renderer_data() {
+    fn the_stripe_order_has_a_shader_code() {
         use epaint::text::SubpixelMode;
         assert_eq!(subpixel_order_code(SubpixelMode::Off), 0);
         assert_eq!(subpixel_order_code(SubpixelMode::Rgb), 1);
         assert_eq!(subpixel_order_code(SubpixelMode::Bgr), 2);
-        assert_eq!(normalized_contrast(0.25), 0.25);
-        assert_eq!(normalized_contrast(-1.0), 0.0);
-        assert_eq!(normalized_contrast(2.0), 1.0);
-        assert_eq!(normalized_contrast(f32::NAN), 0.5);
-        assert_eq!(normalized_gamma(1.6), 1.6);
-        assert_eq!(normalized_gamma(0.5), 1.0);
-        assert_eq!(normalized_gamma(9.0), 3.0);
-        assert_eq!(normalized_gamma(f32::NAN), 1.8);
-        assert_eq!(normalized_bg_luma(0.13), 0.13);
-        assert_eq!(normalized_bg_luma(-0.5), -1.0);
-        assert_eq!(normalized_bg_luma(1.5), 1.0);
-        assert_eq!(normalized_bg_luma(f32::NAN), -1.0);
-    }
-
-    #[test]
-    fn gamma_compensation_boosts_light_on_dark_and_thins_dark_on_light() {
-        assert_eq!(gamma_adjusted_lcd_coverage(0.0, 1.0, 1.8), 0.0);
-        assert_eq!(gamma_adjusted_lcd_coverage(1.0, 1.0, 1.8), 1.0);
-        assert_eq!(gamma_adjusted_lcd_coverage(0.0, 0.0, 1.8), 0.0);
-        assert_eq!(gamma_adjusted_lcd_coverage(1.0, 0.0, 1.8), 1.0);
-        assert!((gamma_adjusted_lcd_coverage(0.5, 1.0, 1.0) - 0.5).abs() < 1e-6);
-        assert!(
-            gamma_adjusted_lcd_coverage(0.5, 1.0, 1.8) > 0.65,
-            "white-on-dark half coverage must be boosted above linear midpoint"
-        );
-        assert!(
-            gamma_adjusted_lcd_coverage(0.5, 0.0, 1.8) < 0.35,
-            "black-on-light half coverage must be thinned below linear midpoint"
-        );
-    }
-
-    #[test]
-    fn neutral_lcd_coverage_receives_the_contrast_curve() {
-        assert_eq!(enhanced_lcd_coverage(0.0, 0.5), 0.0);
-        assert_eq!(enhanced_lcd_coverage(1.0, 0.5), 1.0);
-        assert_eq!(enhanced_lcd_coverage(0.5, 0.0), 0.5);
-        assert!(
-            enhanced_lcd_coverage(0.5, 0.5) > 0.5,
-            "neutral LCD coverage must receive the same contrast curve as tinted coverage"
-        );
     }
 
     #[test]
@@ -556,22 +467,13 @@ mod tests {
             12
         );
         assert_eq!(core::mem::offset_of!(UniformBuffer, subpixel_order), 16);
-        assert_eq!(core::mem::offset_of!(UniformBuffer, subpixel_contrast), 20);
-        assert_eq!(core::mem::offset_of!(UniformBuffer, subpixel_gamma), 24);
-        assert_eq!(core::mem::offset_of!(UniformBuffer, subpixel_bg_luma), 28);
+        assert_eq!(core::mem::offset_of!(UniformBuffer, text_contrast), 20);
         assert_eq!(
-            core::mem::offset_of!(UniformBuffer, gray_text_gamma_light),
-            32
+            core::mem::offset_of!(UniformBuffer, text_grayscale_contrast),
+            24
         );
-        assert_eq!(
-            core::mem::offset_of!(UniformBuffer, gray_text_gamma_dark),
-            36
-        );
-        assert_eq!(core::mem::offset_of!(UniformBuffer, font_atlas), 40);
-        assert_eq!(
-            core::mem::offset_of!(UniformBuffer, subpixel_inverse_bg_luma),
-            44
-        );
+        assert_eq!(core::mem::offset_of!(UniformBuffer, font_atlas), 28);
+        assert_eq!(core::mem::offset_of!(UniformBuffer, text_gamma_ratios), 32);
         assert_eq!(core::mem::size_of::<UniformBuffer>(), 48);
         assert!(core::mem::size_of::<UniformBuffer>().is_multiple_of(16));
     }
@@ -588,238 +490,6 @@ mod tests {
             !subpixel_branch.contains("dither_interleaved"),
             "LCD coverage path must stay deterministic without spatial dithering noise"
         );
-    }
-
-    /// A Rust model of `calibrated_lcd_blend_weights` checked against CPU `TextGamma`.
-    ///
-    /// This proves the ALGORITHM lands within tolerance on the real theme surfaces; it
-    /// cannot prove the WGSL implements it (Naga validates, but does not execute, shaders).
-    /// The ignored `egui_kittest` `subpixel_text` suite renders the real shader on D3D12 and
-    /// Vulkan against the CPU renderer and is the check for the shader itself.
-    #[test]
-    fn calibrated_gpu_blend_model_matches_cpu_text_gamma_on_real_theme_surfaces() {
-        fn srgb_to_linear(c: f32) -> f32 {
-            if c < 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        fn linear_to_srgb(c: f32) -> f32 {
-            if c < 0.0031308 {
-                c * 12.92
-            } else {
-                1.055 * c.powf(1.0 / 2.4) - 0.055
-            }
-        }
-        fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-            let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        }
-        #[expect(clippy::too_many_arguments)]
-        fn gpu_calibrated_result(
-            fg: [f32; 3],
-            bg_actual: [f32; 3],
-            cov: f32,
-            alpha: f32,
-            gamma: f32,
-            contrast: f32,
-            bg_luma: f32,
-            inverse_luma: f32,
-            srgb_target: bool,
-        ) -> [f32; 3] {
-            let lum = (0.299 * fg[0] + 0.587 * fg[1] + 0.114 * fg[2]).clamp(0.0, 1.0);
-            let a = enhanced_lcd_coverage(cov, contrast) * alpha;
-            let mut out = [0.0; 3];
-            let light_text = lum > epaint::polarity_split(bg_luma, inverse_luma);
-            let surface = if light_text == (bg_luma < 0.5) {
-                bg_luma
-            } else {
-                inverse_luma
-            };
-            for ch in 0..3 {
-                let s = fg[ch];
-                let endpoint = if light_text { 0.0 } else { 1.0 };
-                let d = if surface >= 0.0 {
-                    let on_side = if light_text {
-                        lum > surface
-                    } else {
-                        lum < surface
-                    };
-                    let side_w = if on_side {
-                        smoothstep(0.04, 0.16, (lum - surface).abs())
-                    } else {
-                        0.0
-                    };
-                    let ch_trust = smoothstep(0.02, 0.12, (s - surface).abs());
-                    endpoint + (surface - endpoint) * (side_w * ch_trust)
-                } else {
-                    endpoint
-                };
-                let target_gamma =
-                    (s.powf(gamma) * a + d.powf(gamma) * (1.0 - a)).powf(1.0 / gamma);
-
-                out[ch] = if srgb_target {
-                    let s_l = srgb_to_linear(s);
-                    let d_l = srgb_to_linear(d);
-                    let t_l = srgb_to_linear(target_gamma);
-                    let denom = s_l - d_l;
-                    let w = if denom.abs() > 1e-4 {
-                        ((t_l - d_l) / denom).clamp(0.0, 1.0)
-                    } else {
-                        a
-                    };
-                    linear_to_srgb(s_l * w + srgb_to_linear(bg_actual[ch]) * (1.0 - w))
-                } else {
-                    let denom = s - d;
-                    let w = if denom.abs() > 1e-4 {
-                        ((target_gamma - d) / denom).clamp(0.0, 1.0)
-                    } else {
-                        a
-                    };
-                    s * w + bg_actual[ch] * (1.0 - w)
-                };
-            }
-            out
-        }
-
-        let rgb = |r: u8, g: u8, b: u8| [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
-        let scenarios = [
-            // Dark Sharp (gamma=1.404, contrast=0.0) on #191919 and #2b2b2b with neutral + accent
-            (
-                "dark_sharp_19_white",
-                rgb(255, 255, 255),
-                rgb(0x19, 0x19, 0x19),
-                1.0,
-                1.404,
-                0.0,
-                0.13,
-                -1.0,
-            ),
-            (
-                "dark_sharp_2b_white",
-                rgb(255, 255, 255),
-                rgb(0x2b, 0x2b, 0x2b),
-                1.0,
-                1.404,
-                0.0,
-                0.13,
-                -1.0,
-            ),
-            (
-                "dark_sharp_19_dim",
-                rgb(0x9d, 0x9d, 0x9d),
-                rgb(0x19, 0x19, 0x19),
-                1.0,
-                1.404,
-                0.0,
-                0.13,
-                -1.0,
-            ),
-            (
-                "dark_sharp_19_accent",
-                rgb(0x4c, 0xc2, 0xff),
-                rgb(0x19, 0x19, 0x19),
-                1.0,
-                1.404,
-                0.0,
-                0.13,
-                -1.0,
-            ),
-            (
-                "dark_sharp_19_kernel",
-                rgb(0x3a, 0x63, 0xd9),
-                rgb(0x19, 0x19, 0x19),
-                1.0,
-                1.404,
-                0.0,
-                0.13,
-                -1.0,
-            ),
-            // Dark Standard translucent (gamma=1.8, contrast=0.5, alpha=0.5)
-            (
-                "dark_std_translucent",
-                rgb(255, 255, 255),
-                rgb(0x2b, 0x2b, 0x2b),
-                0.5,
-                1.8,
-                0.5,
-                0.13,
-                -1.0,
-            ),
-            // Light Sharp (gamma=1.584, contrast=0.0) on #f3f3f3 and #ffffff with neutral + accent
-            (
-                "light_sharp_f3_text",
-                rgb(0x1a, 0x1a, 0x1a),
-                rgb(0xf3, 0xf3, 0xf3),
-                1.0,
-                1.584,
-                0.0,
-                0.96,
-                0.13,
-            ),
-            (
-                "light_sharp_f3_dim",
-                rgb(0x5f, 0x5f, 0x5f),
-                rgb(0xf3, 0xf3, 0xf3),
-                1.0,
-                1.584,
-                0.0,
-                0.96,
-                0.13,
-            ),
-            (
-                "light_sharp_ff_accent",
-                rgb(0x00, 0x78, 0xd4),
-                rgb(0xff, 0xff, 0xff),
-                1.0,
-                1.584,
-                0.0,
-                0.96,
-                0.13,
-            ),
-            // Light Sharp white toast text on `from_black_alpha(220)` over the page: the
-            // opposite-polarity case, solved against the inverse surface.
-            (
-                "light_sharp_toast_white",
-                rgb(255, 255, 255),
-                rgb(0x21, 0x21, 0x21),
-                1.0,
-                1.584,
-                0.0,
-                0.96,
-                0.13,
-            ),
-        ];
-
-        for (label, fg, bg, alpha, gamma, contrast, bg_luma, inverse_luma) in scenarios {
-            for srgb_target in [false, true] {
-                for cov in [0.15_f32, 0.5, 0.85] {
-                    let a = enhanced_lcd_coverage(cov, contrast) * alpha;
-                    let gpu = gpu_calibrated_result(
-                        fg,
-                        bg,
-                        cov,
-                        alpha,
-                        gamma,
-                        contrast,
-                        bg_luma,
-                        inverse_luma,
-                        srgb_target,
-                    );
-                    let limit = if gamma > 1.5 && bg[0] < 0.5 { 3.5 } else { 3.0 };
-                    for ch in 0..3 {
-                        let cpu = (fg[ch].powf(gamma) * a + bg[ch].powf(gamma) * (1.0 - a))
-                            .powf(1.0 / gamma);
-                        assert!(
-                            (cpu - gpu[ch]).abs() * 255.0 <= limit,
-                            "{label} srgb={srgb_target} ch={ch} cov={cov}: cpu={cpu} gpu={}",
-                            gpu[ch]
-                        );
-                    }
-                }
-            }
-        }
     }
 
     #[test]

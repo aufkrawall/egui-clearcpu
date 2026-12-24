@@ -54,11 +54,11 @@ pub(crate) struct FrameKey {
     pub clear_bgrx: u32,
     pub text_mode: u8,
     pub subpixel: u8,
-    pub gamma_bits: u32,
-    pub contrast_bits: u32,
-    /// Render-time grayscale curve: light/dark exponents and polarity split (`0` bits when
-    /// the atlas holds final alpha). Applied after hashing like gamma, so keyed.
-    pub gray_text_bits: [u32; 3],
+    /// The alpha correction for text ([`epaint::text::GlyphBlend`]). It is applied after the
+    /// shapes were hashed, so it has to be part of the key.
+    pub text_ratio_bits: [u32; 4],
+    pub text_contrast_bits: [u32; 2],
+    pub gray_at_blend: bool,
     pub round_rects_to_pixels: bool,
     pub round_text_to_pixels: bool,
     pub round_line_segments_to_pixels: bool,
@@ -75,7 +75,6 @@ pub(crate) struct FrameKey {
 }
 
 impl FrameKey {
-    #[expect(clippy::too_many_arguments)]
     pub fn new(
         width: u32,
         height: u32,
@@ -83,9 +82,7 @@ impl FrameKey {
         clear_bgrx: u32,
         text_mode: TextMode,
         subpixel: epaint::text::SubpixelMode,
-        gamma: f32,
-        contrast: f32,
-        gray_text: Option<([f32; 2], f32)>,
+        (blend, gray_at_blend): (epaint::text::GlyphBlend, bool),
     ) -> Self {
         Self {
             width,
@@ -97,11 +94,9 @@ impl FrameKey {
                 TextMode::Tessellate => 1,
             },
             subpixel: subpixel as u8,
-            gamma_bits: f32_bits(gamma),
-            contrast_bits: f32_bits(contrast),
-            gray_text_bits: gray_text.map_or([0; 3], |([light, dark], split)| {
-                [f32_bits(light), f32_bits(dark), f32_bits(split)]
-            }),
+            text_ratio_bits: blend.gamma_ratios().map(f32_bits),
+            text_contrast_bits: [blend.contrast(), blend.grayscale_contrast()].map(f32_bits),
+            gray_at_blend,
             // Every tessellation option that changes pixels for unmodified shapes, not just
             // the ones the app happens to set at startup: a tile hash is only sound if two
             // frames with equal hashes and an equal key really do produce equal pixels.
@@ -753,7 +748,7 @@ fn hash_clipped_shape(
             // A small filled circle can be tessellated through a prerasterized disc that
             // lives in the font atlas, so its pixels may depend on that atlas even though the
             // shape names no texture. Hashing the atlas here keeps that invariant local
-            // instead of relying on the atlas size and gamma/contrast being keyed too.
+            // instead of relying on the atlas size and the text options being keyed too.
             h.write_texture_id(TextureId::Managed(0), textures);
         }
         Shape::Ellipse(EllipseShape {
@@ -857,7 +852,8 @@ mod tests {
     use crate::{Painter, Target};
     use emath::pos2;
     use epaint::{
-        ColorImage, CornerRadius, ImageDelta, TessellationOptions, textures::TextureOptions,
+        ColorImage, CornerRadius, ImageDelta, TessellationOptions, text::TextOptions,
+        textures::TextureOptions,
     };
 
     const W: u32 = 256;
@@ -971,18 +967,41 @@ mod tests {
             painter.paint_shapes_damaged(&mut target, &ctx, Vec::new(), Color32::WHITE, false);
         assert_eq!(text.dirty_tiles, text.total_tiles, "text rects");
 
-        painter.set_gray_text(Some([0.8, 1.5]), 0.13);
-        let gray =
-            painter.paint_shapes_damaged(&mut target, &ctx, Vec::new(), Color32::WHITE, false);
-        assert_eq!(gray.dirty_tiles, gray.total_tiles, "grayscale text curve");
-
-        painter.set_gray_text(Some([0.8, 1.5]), 0.545);
-        let polarity =
-            painter.paint_shapes_damaged(&mut target, &ctx, Vec::new(), Color32::WHITE, false);
-        assert_eq!(
-            polarity.dirty_tiles, polarity.total_tiles,
-            "grayscale polarity reference"
-        );
+        for (what, options) in [
+            (
+                "gamma",
+                TextOptions {
+                    text_gamma: 1.4,
+                    ..Default::default()
+                },
+            ),
+            (
+                "contrast",
+                TextOptions {
+                    text_contrast: 0.1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "grayscale contrast",
+                TextOptions {
+                    text_grayscale_contrast: 0.1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "raw grayscale coverage",
+                TextOptions {
+                    color_transfer_function: epaint::FontColorTransferFunction::AtBlend,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            painter.set_text_options(&options);
+            let stats =
+                painter.paint_shapes_damaged(&mut target, &ctx, Vec::new(), Color32::WHITE, false);
+            assert_eq!(stats.dirty_tiles, stats.total_tiles, "{what}");
+        }
     }
 
     /// Damage rects are physical pixels and must stay inside the target even when the window

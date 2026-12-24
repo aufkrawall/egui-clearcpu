@@ -10,11 +10,11 @@
 
 uniform sampler2D u_sampler;
 
-// CLEARCPU: render-time grayscale glyph weight for raw-coverage atlases
-// (`FontColorTransferFunction::PolarityGamma`): (light-text exponent, dark-text exponent,
-// polarity split luma (`epaint::polarity_split`), 1 while drawing the managed font atlas). Same rule as
-// `egui.wgsl`'s `gray_text_texel` and `egui_software`'s `gray` module.
-uniform vec4 u_gray_text;
+// CLEARCPU (#21): alpha for grayscale glyph coverage, corrected for the text colour like
+// DirectWrite does. `epaint::text::GlyphBlend` explains the formula and names its source.
+uniform vec4 u_text_gamma_ratios;
+// Less than 0 for other textures, and if the atlas already holds final alpha.
+uniform float u_text_grayscale_contrast;
 
 #if NEW_SHADER_INTERFACE
     in vec4 v_rgba_in_gamma;
@@ -50,7 +50,7 @@ vec3 dither_interleaved(vec3 rgb, float levels) {
 }
 
 vec4 gray_text_texel(vec4 tex, vec4 color) {
-    if (u_gray_text.w < 0.5) {
+    if (u_text_grayscale_contrast < 0.0) {
         return tex;
     }
     float c = tex.a;
@@ -59,13 +59,16 @@ vec4 gray_text_texel(vec4 tex, vec4 color) {
         || abs(tex.r - c) > tolerance || abs(tex.g - c) > tolerance || abs(tex.b - c) > tolerance) {
         return tex;
     }
-    vec3 straight = vec3(0.0);
+    vec3 text = vec3(0.0);
     if (color.a > 0.0) {
-        straight = clamp(color.rgb / max(color.a, 1e-5), 0.0, 1.0);
+        text = clamp(color.rgb / color.a, 0.0, 1.0);
     }
-    float luma = dot(straight, vec3(0.299, 0.587, 0.114));
-    float e = luma > u_gray_text.z ? u_gray_text.x : u_gray_text.y;
-    return vec4(pow(c, e));
+    float k = u_text_grayscale_contrast * clamp(3.0 - 4.0 * dot(text, vec3(0.30, 0.59, 0.11)), 0.0, 1.0);
+    float f = dot(text, vec3(0.25, 0.5, 0.25));
+    float a = c * (k + 1.0) / (c * k + 1.0);
+    vec4 g = u_text_gamma_ratios;
+    float alpha = a + a * (1.0 - a) * ((g.x * f + g.y) * a + (g.z * f + g.w));
+    return vec4(clamp(alpha, 0.0, 1.0));
 }
 
 void main() {

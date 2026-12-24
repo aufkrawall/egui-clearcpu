@@ -34,27 +34,10 @@
 use ecolor::Color32;
 use epaint::text::SubpixelMode;
 
-use crate::gamma::TextGamma;
-use crate::gray::GrayTextCurves;
+use crate::curves::TextCurves;
 use crate::raster::ScreenVertex;
 use crate::target::{PixelRect, Target};
 use crate::texture::Texture;
-
-/// How glyph coverage is turned into pixels.
-#[derive(Clone, Copy)]
-pub struct TextBlend<'a> {
-    /// `Off` means the atlas holds grayscale coverage and the ordinary premultiplied
-    /// blend applies. Otherwise each channel carries its own coverage.
-    pub subpixel: SubpixelMode,
-    /// Gamma and contrast tables. Only consulted on the sub-pixel path: the grayscale
-    /// path must stay bit-identical to the triangle rasterizer, and applying gamma there
-    /// would silently change every existing rendering.
-    pub gamma: &'a TextGamma,
-    /// CLEARCPU: render-time grayscale curve for raw-coverage atlases
-    /// (`FontColorTransferFunction::PolarityGamma`). The triangle rasterizer applies the
-    /// same table to font-atlas texels, so the two paths stay in agreement.
-    pub gray: Option<&'a GrayTextCurves>,
-}
 
 /// How close a coordinate must be to an integer to count as pixel-aligned.
 ///
@@ -69,6 +52,8 @@ const SNAP_EPS: f32 = 1.0 / 64.0;
 /// with `pos` in physical pixels and `uv` in **texels** (not normalised -- the caller
 /// must not divide by the atlas size, which would throw away exactness).
 ///
+/// `subpixel` says what the atlas holds, and `curves` turns its coverage into alpha.
+///
 /// Returns `false` when the quad is not an axis-aligned 1:1 rectangle, leaving the caller
 /// to tessellate it instead.
 pub fn blit_quad(
@@ -76,7 +61,8 @@ pub fn blit_quad(
     clip: PixelRect,
     v: &[ScreenVertex; 4],
     atlas: &Texture,
-    blend: TextBlend<'_>,
+    subpixel: SubpixelMode,
+    curves: &mut TextCurves,
 ) -> bool {
     let (lt, rt, lb, rb) = (&v[0], &v[1], &v[2], &v[3]);
 
@@ -123,12 +109,14 @@ pub fn blit_quad(
         (u0, v0),
         lt.color,
         atlas,
-        blend,
+        subpixel,
+        curves,
     );
     true
 }
 
 /// The blit itself, over an already-validated 1:1 rectangle.
+#[expect(clippy::too_many_arguments)]
 fn blit_rect(
     target: &mut Target<'_>,
     clip: PixelRect,
@@ -136,7 +124,8 @@ fn blit_rect(
     (u0, v0): (i32, i32),
     color: Color32,
     atlas: &Texture,
-    blend: TextBlend<'_>,
+    subpixel: SubpixelMode,
+    curves: &mut TextCurves,
 ) {
     let bounds = clip.intersect(target.bounds()).intersect(PixelRect {
         min_x: x0,
@@ -152,29 +141,19 @@ fn blit_rect(
     if ca == 0 {
         return;
     }
-    // The gamma blend needs the *straight* text colour: it interpolates between source
-    // and destination, with coverage carrying the alpha. Using the premultiplied value
-    // would darken faded text twice over.
+    // Coverage carries the alpha, so the correction needs the *straight* text colour. The
+    // premultiplied one would darken faded text twice.
     let [sr, sg, sb, _] = color.to_srgba_unmultiplied();
+    let curves = curves.for_color([sr, sg, sb]);
     let solid_packed = crate::target::pack_rgb(sr, sg, sb);
 
     let atlas_w = atlas.width as i32;
     let atlas_h = atlas.height as i32;
 
-    let is_subpixel = !blend.subpixel.is_off();
-    let swaps_rb = blend.subpixel.swaps_rb();
-    let s_lin_r = blend.gamma.linear_u16(sr);
-    let s_lin_g = blend.gamma.linear_u16(sg);
-    let s_lin_b = blend.gamma.linear_u16(sb);
-    // One glyph quad has one colour, so its polarity -- and its table -- is fixed here.
-    let gray_lut = blend
-        .gray
-        .map(|curves| curves.lut_for_straight([sr, sg, sb]));
+    let is_subpixel = !subpixel.is_off();
+    let swaps_rb = subpixel.swaps_rb();
     let ordinary_texel = |texel: Color32, dst: u32| -> Option<u32> {
-        let texel = match gray_lut {
-            Some(lut) => crate::gray::apply(lut, texel),
-            None => texel,
-        };
+        let texel = curves.correct_gray(texel);
         let [tr, tg, tb, ta] = texel.to_array();
         if (ta | tr | tg | tb) == 0 {
             return None;
@@ -214,64 +193,11 @@ fn blit_rect(
         let src_slice = &atlas.pixels[src_start..src_start + count];
         let dst_slice = &mut dst_row[x_start as usize..x_start as usize + count];
 
-        if !is_subpixel {
+        if is_subpixel {
             for (&texel, dst) in src_slice.iter().zip(dst_slice.iter_mut()) {
-                if let Some(pixel) = ordinary_texel(texel, *dst) {
-                    *dst = pixel;
+                if texel == Color32::TRANSPARENT {
+                    continue; // Most of a glyph's rectangle.
                 }
-            }
-        } else if ca == 255 {
-            // Hot path: opaque sub-pixel ClearType text.
-            if swaps_rb {
-                for (&texel, dst) in src_slice.iter().zip(dst_slice.iter_mut()) {
-                    if !epaint::text::subpixel::is_lcd_texel(texel) {
-                        if let Some(pixel) = ordinary_texel(texel, *dst) {
-                            *dst = pixel;
-                        }
-                        continue;
-                    }
-                    let [tr, tg, tb, _] = texel.to_array();
-                    if tb == 255 && tg == 255 && tr == 255 {
-                        *dst = solid_packed;
-                        continue;
-                    }
-                    let d = *dst;
-                    let dr = ((d >> 16) & 0xff) as u8;
-                    let dg = ((d >> 8) & 0xff) as u8;
-                    let db = (d & 0xff) as u8;
-                    let r = blend.gamma.blend_channel_fast(s_lin_r, sr, dr, tb);
-                    let g = blend.gamma.blend_channel_fast(s_lin_g, sg, dg, tg);
-                    let b = blend.gamma.blend_channel_fast(s_lin_b, sb, db, tr);
-                    *dst = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-                }
-            } else {
-                for (&texel, dst) in src_slice.iter().zip(dst_slice.iter_mut()) {
-                    if !epaint::text::subpixel::is_lcd_texel(texel) {
-                        if let Some(pixel) = ordinary_texel(texel, *dst) {
-                            *dst = pixel;
-                        }
-                        continue;
-                    }
-                    let [tr, tg, tb, _] = texel.to_array();
-                    if tr == 255 && tg == 255 && tb == 255 {
-                        *dst = solid_packed;
-                        continue;
-                    }
-                    let d = *dst;
-                    let dr = ((d >> 16) & 0xff) as u8;
-                    let dg = ((d >> 8) & 0xff) as u8;
-                    let db = (d & 0xff) as u8;
-                    let r = blend.gamma.blend_channel_fast(s_lin_r, sr, dr, tr);
-                    let g = blend.gamma.blend_channel_fast(s_lin_g, sg, dg, tg);
-                    let b = blend.gamma.blend_channel_fast(s_lin_b, sb, db, tb);
-                    *dst = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-                }
-            }
-        } else {
-            // Translucent sub-pixel text: apply enhanced contrast to glyph coverage first,
-            // then scale by straight text opacity `ca` so solid interiors stay at `ca` and
-            // CPU matches `egui_lcd.wgsl`.
-            for (&texel, dst) in src_slice.iter().zip(dst_slice.iter_mut()) {
                 if !epaint::text::subpixel::is_lcd_texel(texel) {
                     if let Some(pixel) = ordinary_texel(texel, *dst) {
                         *dst = pixel;
@@ -279,21 +205,18 @@ fn blit_rect(
                     continue;
                 }
                 let [tr, tg, tb, _] = texel.to_array();
-                let (cov_r, cov_b) = if swaps_rb { (tb, tr) } else { (tr, tb) };
-                let d = *dst;
-                let dr = ((d >> 16) & 0xff) as u8;
-                let dg = ((d >> 8) & 0xff) as u8;
-                let db = (d & 0xff) as u8;
-                let r = blend
-                    .gamma
-                    .blend_channel_alpha_fast(s_lin_r, sr, dr, cov_r, ca);
-                let g = blend
-                    .gamma
-                    .blend_channel_alpha_fast(s_lin_g, sg, dg, tg, ca);
-                let b = blend
-                    .gamma
-                    .blend_channel_alpha_fast(s_lin_b, sb, db, cov_b, ca);
-                *dst = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                if ca == 255 && tr == 255 && tg == 255 && tb == 255 {
+                    *dst = solid_packed;
+                    continue;
+                }
+                let coverage = if swaps_rb { [tb, tg, tr] } else { [tr, tg, tb] };
+                *dst = curves.blend_lcd(coverage, ca, *dst);
+            }
+        } else {
+            for (&texel, dst) in src_slice.iter().zip(dst_slice.iter_mut()) {
+                if let Some(pixel) = ordinary_texel(texel, *dst) {
+                    *dst = pixel;
+                }
             }
         }
     }
@@ -325,25 +248,33 @@ mod tests {
         ScreenVertex { x, y, u, v, color }
     }
 
-    fn gamma_tables() -> &'static TextGamma {
-        static G: std::sync::OnceLock<TextGamma> = std::sync::OnceLock::new();
-        G.get_or_init(TextGamma::default)
+    /// [`super::blit_quad`] with curves of its own.
+    fn blit_quad(
+        target: &mut Target<'_>,
+        clip: PixelRect,
+        v: &[ScreenVertex; 4],
+        atlas: &Texture,
+        (subpixel, mut curves): (SubpixelMode, TextCurves),
+    ) -> bool {
+        super::blit_quad(target, clip, v, atlas, subpixel, &mut curves)
     }
 
-    fn gray() -> TextBlend<'static> {
-        TextBlend {
-            subpixel: SubpixelMode::Off,
-            gamma: gamma_tables(),
-            gray: None,
-        }
+    fn gray() -> (SubpixelMode, TextCurves) {
+        lcd(SubpixelMode::Off)
     }
 
-    fn lcd(mode: SubpixelMode) -> TextBlend<'static> {
-        TextBlend {
-            subpixel: mode,
-            gamma: gamma_tables(),
-            gray: None,
-        }
+    fn lcd(mode: SubpixelMode) -> (SubpixelMode, TextCurves) {
+        (mode, TextCurves::default())
+    }
+
+    /// Windows' default gamma with this contrast.
+    fn lcd_with_contrast(contrast: f32) -> (SubpixelMode, TextCurves) {
+        let mut curves = TextCurves::default();
+        curves.set_options(&epaint::text::TextOptions {
+            text_contrast: contrast,
+            ..Default::default()
+        });
+        (SubpixelMode::Rgb, curves)
     }
 
     /// A 4x4 atlas whose texels encode their own coordinates in the alpha channel, so a
@@ -595,7 +526,6 @@ mod tests {
 
         // Solid coverage at half opacity must not be boosted by enhanced contrast.
         let render_with_contrast = |contrast| {
-            let gamma = TextGamma::new(1.8, contrast);
             let mut buf = vec![0x002b2b2b; 4];
             let mut target = Target::new(&mut buf, 2, 2).unwrap();
             let q = quad(
@@ -612,11 +542,7 @@ mod tests {
                 full_clip(2, 2),
                 &q,
                 &atlas,
-                TextBlend {
-                    subpixel: SubpixelMode::Rgb,
-                    gamma: &gamma,
-                    gray: None,
-                },
+                lcd_with_contrast(contrast),
             );
             buf[0]
         };
@@ -642,22 +568,22 @@ mod tests {
                 options: TextureOptions::NEAREST,
             };
             let render = |contrast| {
-                let gamma = TextGamma::new(1.8, contrast);
-                let blend = TextBlend {
-                    subpixel: SubpixelMode::Rgb,
-                    gamma: &gamma,
-                    gray: None,
-                };
-                let mut buf = vec![0u32; 4];
+                let mut buf = vec![0x00ff_ffff; 4];
                 let mut target = Target::new(&mut buf, 2, 2).unwrap();
-                let q = quad(0.0, 0.0, 1.0, 1.0, 0.0, 0.0, Color32::WHITE);
-                assert!(blit_quad(&mut target, full_clip(2, 2), &q, &atlas, blend));
+                let q = quad(0.0, 0.0, 1.0, 1.0, 0.0, 0.0, Color32::BLACK);
+                assert!(blit_quad(
+                    &mut target,
+                    full_clip(2, 2),
+                    &q,
+                    &atlas,
+                    lcd_with_contrast(contrast)
+                ));
                 buf[0]
             };
             let channels =
                 |pixel| ((pixel >> 16) & 0xff_u32) + ((pixel >> 8) & 0xff_u32) + (pixel & 0xff_u32);
             assert!(
-                channels(render(0.5)) > channels(render(0.0)),
+                channels(render(0.5)) < channels(render(0.0)),
                 "LCD coverage {coverage:?} must receive the contrast boost"
             );
         }

@@ -23,7 +23,7 @@
 //! Everything is driven through a real `egui::Context`, so the galley, the atlas and the
 //! texture deltas arrive exactly as they do in an application.
 
-use egui::{Color32, FontId, Rect, Stroke, TextureId, pos2};
+use egui::{Color32, FontId, Rect, Stroke, TextureId, epaint::text::TextOptions, pos2};
 use egui_software::{Painter, ShapeContext, Target, TextMode, pack_rgb};
 
 const W: u32 = 360;
@@ -102,15 +102,13 @@ fn capture_with_transfer(
 }
 
 fn render(frame: &Frame, mode: TextMode) -> Vec<u32> {
-    render_with_gray(frame, mode, None)
+    render_with(frame, mode, &TextOptions::default())
 }
 
-fn render_with_gray(frame: &Frame, mode: TextMode, gray: Option<([f32; 2], f32)>) -> Vec<u32> {
+fn render_with(frame: &Frame, mode: TextMode, options: &TextOptions) -> Vec<u32> {
     let mut painter = Painter::new();
     painter.set_text_mode(mode);
-    if let Some((exponents, background)) = gray {
-        painter.set_gray_text(Some(exponents), background);
-    }
+    painter.set_text_options(options);
     for (id, delta) in &frame.textures {
         painter.set_texture(*id, delta);
     }
@@ -132,12 +130,12 @@ fn render_with_gray(frame: &Frame, mode: TextMode, gray: Option<([f32; 2], f32)>
 }
 
 fn assert_identical(frame: &Frame, what: &str) {
-    assert_identical_with_gray(frame, what, None);
+    assert_identical_with(frame, what, &TextOptions::default());
 }
 
-fn assert_identical_with_gray(frame: &Frame, what: &str, gray: Option<([f32; 2], f32)>) {
-    let blit = render_with_gray(frame, TextMode::Blit, gray);
-    let tess = render_with_gray(frame, TextMode::Tessellate, gray);
+fn assert_identical_with(frame: &Frame, what: &str, options: &TextOptions) {
+    let blit = render_with(frame, TextMode::Blit, options);
+    let tess = render_with(frame, TextMode::Tessellate, options);
 
     let bg = pack_rgb(BG.r(), BG.g(), BG.b());
     let painted = blit.iter().filter(|&&p| p != bg).count();
@@ -289,14 +287,11 @@ fn identical_with_faded_and_coloured_text() {
     assert_identical(&frame, "faded and coloured text");
 }
 
-/// The render-time grayscale curve (`PolarityGamma`) is applied by the blitter and by the
-/// triangle rasterizer alike, for both polarities, so the two paths still agree.
+/// The alpha correction for grayscale text is applied by the blitter and by the triangle
+/// rasterizer alike, for light and dark text, so the two paths still agree.
 #[test]
-fn identical_with_the_render_time_grayscale_curve() {
-    let transfer = egui::epaint::FontColorTransferFunction::PolarityGamma {
-        light_text: 0.8,
-        dark_text: 1.5,
-    };
+fn identical_with_the_grayscale_alpha_correction() {
+    let transfer = egui::epaint::FontColorTransferFunction::AtBlend;
     let frame = capture_with_transfer(1.5, Some(transfer), |ui| {
         ui.label(egui::RichText::new("light text").size(13.0));
         ui.label(
@@ -306,12 +301,15 @@ fn identical_with_the_render_time_grayscale_curve() {
                 .size(13.0),
         );
     });
-    let curve = Some(([0.8, 1.5], egui::epaint::polarity_split(0.13, -1.0)));
-    assert_identical_with_gray(&frame, "render-time grayscale curve", curve);
+    let options = TextOptions {
+        color_transfer_function: transfer,
+        ..Default::default()
+    };
+    assert_identical_with(&frame, "grayscale alpha correction", &options);
     assert_ne!(
-        render_with_gray(&frame, TextMode::Blit, curve),
+        render_with(&frame, TextMode::Blit, &options),
         render(&frame, TextMode::Blit),
-        "the curve must actually change raw-coverage text"
+        "the correction must change raw-coverage text"
     );
 }
 

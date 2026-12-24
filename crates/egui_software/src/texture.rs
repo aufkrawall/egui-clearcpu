@@ -16,7 +16,7 @@ pub struct Texture {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LcdAtlasSample {
     /// Bilinearly filtered mean coverage from zero-alpha LCD texels (`0..=255`).
-    /// Blended through `TextGamma` to match upright LCD text and `egui_lcd.wgsl`.
+    /// Gets the same alpha correction as upright LCD text, like in `egui_lcd.wgsl`.
     LcdCoverage(u8),
     /// Ordinary premultiplied texel (color glyph, grayscale glyph, `WHITE_UV`, or empty).
     Ordinary(Color32),
@@ -46,8 +46,8 @@ impl Texture {
     }
 
     /// Sample a font atlas for transformed/fallback LCD text, preserving whether the
-    /// sample came purely from LCD coverage texels so the rasterizer can apply `TextGamma`
-    /// and contrast (matching `egui_lcd.wgsl`'s off-grid fallback) without affecting
+    /// sample came purely from LCD coverage texels so the rasterizer can correct
+    /// its alpha (matching `egui_lcd.wgsl`'s off-grid fallback) without affecting
     /// premultiplied color glyphs or `WHITE_UV` geometry in the same atlas.
     pub(crate) fn sample_lcd_or_ordinary(&self, u: f32, v: f32) -> LcdAtlasSample {
         if self.width == 0 || self.height == 0 {

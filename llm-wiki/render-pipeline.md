@@ -1,14 +1,14 @@
 # Render Pipeline
 
-Last verified: 2026-12-22. Measurements are from 2026-11-27 unless noted.
+Last verified: 2026-12-24.
 
 Primary sources: `crates/egui_software/`, `crates/egui-wgpu/src/{renderer.rs,egui_lcd.wgsl}`,
-`crates/epaint/src/text/{font_face.rs,subpixel.rs}`, `crates/eframe/src/native/software_integration.rs`.
+`crates/epaint/src/text/{font_face.rs,subpixel.rs,glyph_blend.rs}`, `crates/eframe/src/native/software_integration.rs`.
 
 ## Layers
 
 ```
-app                      decides sub-pixel mode, filter, gamma, contrast, background luminance
+app                      decides sub-pixel mode, filter, gamma, contrast
   |  style.visuals.text_options
 epaint                   3x horizontal rasterization -> per-channel coverage in the atlas
 egui-wgpu                optional dual-source pipeline for the font atlas
@@ -33,10 +33,10 @@ if all of these hold:
 - **Nothing rescales the window afterwards:** no remote desktop, no DPI-unaware process, no
   rotated display.
 
-`text_gamma` and `text_contrast` normally come from the platform. `text_background_luma` is the
-luminance of the usual page background and `text_inverse_background_luma` that of surfaces with
-text of the opposite polarity, such as a dark toast in a light theme. Both default to unknown
-(`-1.0`); setting them makes GPU text match the CPU renderer.
+`text_gamma`, `text_contrast` and `text_grayscale_contrast` normally come from the platform. On
+Windows, DirectWrite's `IDWriteRenderingParams1` has all three. For the look of FreeType with cairo,
+set gamma 1 and both contrasts 0. For grayscale text they apply only with
+`FontColorTransferFunction::AtBlend`.
 
 ## Rules that must not break
 
@@ -94,32 +94,51 @@ is replayed from `Context::fonts` instead of being copied.
   requested mode, because the LCD mode would drop their horizontal grid-fitting.
 - BGR swaps red and blue while blending. The filter is symmetric, so the atlas does not change.
 
-## Blending
+## Curves
+
+`vello_cpu` flattens curves to within a quarter of a pixel, and that is fixed. In 13 px text the
+error is visible: round strokes get lighter outside and heavier inside. So the outline is flattened
+to 0.01 px first. This is done for sub-pixel text and with `AtBlend` only, so upstream's grayscale
+output stays unchanged.
+
+## From coverage to alpha
+
+Coverage used directly as alpha makes light text on dark surfaces look thin. `GlyphBlend` in
+`epaint` corrects it with the formula that Microsoft published in Windows Terminal (MIT license).
+Direct2D gives the same pixels: at most 2.2 of 255 apart in seven colour pairs, for ClearType and
+grayscale.
 
 ```
-a'  = a * (1 + k * (1 - a))                      # contrast
-out = ( src^g * a' + dst^g * (1 - a') ) ^ (1/g)  # gamma-space blend
+k     = contrast * clamp(3 - 4 * luma(text), 0, 1)
+a     = coverage * (k + 1) / (coverage * k + 1)
+alpha = a + a * (1 - a) * ((g0 * f + g1) * a + (g2 * f + g3))   # g0..g3 depend on gamma
+out   = mix(background, text, alpha)
 ```
 
-This is an empirical match, not a published specification of DirectWrite's curve.
+- The correction depends on the text colour and not on the background. So a GPU can do it with
+  fixed-function blending, on every surface, without knowing what is below.
+- LCD text takes `f` per channel. Grayscale text takes one weighted mean and has its own contrast.
+- The CPU renderer keeps tables for the last 16 text colours. The shaders calculate it per pixel.
+- Text opacity is applied after the correction. Before it, fading would change the weight.
+- GDI interop (`IDWriteBitmapRenderTarget`) blends ClearType with an older formula. Do not measure
+  against it.
 
-The CPU renderer knows the pixel below and applies the formula directly. The GPU cannot read it
-during fixed-function blending, so the shader solves for the weight that gives the same result on
-the background the app announced. It is exact on that surface only. Measured on D3D12 and Vulkan
-with `Unorm` targets, upright text differs from the CPU by about 1 step of 255 on average and at
-most 7 where two glyph quads overlap; italics by up to 8.
+Measured on D3D12 and Vulkan with `Unorm` targets, CPU and GPU differ by at most 3 of 255, upright
+and italic, LCD and grayscale.
+
+sRGB targets blend in linear space. There the LCD shader converts the alpha for an assumed page:
+luminance 0.13 behind light text, 0.96 behind dark text. On typical pages upright text is then at
+most 5 of 255 off, italics up to 16. Grayscale text uses the ordinary pipeline, as in upstream, and
+does not match there. Prefer `Unorm`, as eframe does.
 
 LCD edges are not dithered, so CPU and GPU output stay comparable.
 
-## Grayscale weight
+## Glyph positions
 
-`FontColorTransferFunction::PolarityGamma` keeps raw coverage in the atlas. Each renderer applies
-`alpha = coverage^e` and picks `e` by the text colour: above `epaint::polarity_split` the text
-counts as light on dark. One curve in the shared atlas could not serve both, and made white labels
-on dark surfaces too thin in a light theme.
-
-On sRGB targets the ordinary pipeline blends in linear space, as in upstream, so grayscale text
-does not match the CPU there. `Unorm` targets do.
+With `TextOptions::subpixel_binning`, glyphs sit on quarter pixels. Without it each one is rounded to
+a whole pixel, and the gaps between letters are off by up to a pixel. At 13 px that is a bigger
+difference to native text than everything else on this page together. Vertically, glyphs always sit
+on whole pixels.
 
 ## wgpu start-up and hiding
 

@@ -12,8 +12,8 @@ use wgpu::util::DeviceExt as _;
 
 use lcd_text::{
     atlas_upload_needs_grayscale, bounded_validation_error, font_subpixel_after, lcd_shader_source,
-    lcd_shader_validation, lcd_texel_as_grayscale, normalized_bg_luma, normalized_contrast,
-    normalized_gamma, subpixel_order_code, subpixel_text_supported, use_lcd_pipeline,
+    lcd_shader_validation, lcd_texel_as_grayscale, subpixel_order_code, subpixel_text_supported,
+    use_lcd_pipeline,
 };
 use side_by_side::side_by_side;
 
@@ -162,30 +162,20 @@ struct UniformBuffer {
     /// See also <https://github.com/emilk/egui/issues/5295>.
     predictable_texture_filtering: u32,
 
-    /// `0` = grayscale/off, `1` = RGB stripes, `2` = BGR stripes.
+    /// CLEARCPU (#15): `0` = grayscale/off, `1` = RGB stripes, `2` = BGR stripes.
     subpixel_order: u32,
 
-    /// Enhanced-contrast weight from [`epaint::TextOptions::text_contrast`].
-    subpixel_contrast: f32,
+    /// CLEARCPU (#21): the parameters of [`epaint::text::GlyphBlend`].
+    text_contrast: f32,
 
-    /// Blend-space gamma from [`epaint::TextOptions::text_gamma`].
-    subpixel_gamma: f32,
-
-    /// Expected sRGB background luminance (`0.0..=1.0`), or `< 0.0` when unknown. Calibrates
-    /// the LCD blend and decides grayscale text polarity.
-    subpixel_bg_luma: f32,
-
-    /// CLEARCPU: render-time grayscale exponents
-    /// ([`epaint::FontColorTransferFunction::render_time_exponents`]); `0.0` = off.
-    gray_text_gamma_light: f32,
-    gray_text_gamma_dark: f32,
+    /// Negative if the atlas already holds final alpha for grayscale text.
+    text_grayscale_contrast: f32,
 
     /// `1` in the font-atlas uniform bind group, `0` in the ordinary one.
     font_atlas: u32,
 
-    /// Expected luminance under opposite-polarity text, or `< 0.0` when unknown. Also keeps
-    /// the struct at 48 bytes (WGSL's 16-byte uniform size contract).
-    subpixel_inverse_bg_luma: f32,
+    /// WGSL aligns a `vec4` to 16 bytes, so this starts at offset 32.
+    text_gamma_ratios: [f32; 4],
 }
 
 struct SlicedBuffer {
@@ -307,14 +297,10 @@ pub struct Renderer {
     /// Current atlas contract and weight. These are uploaded through the uniform buffer;
     /// the renderer never guesses them from colors.
     subpixel_mode: epaint::text::SubpixelMode,
-    subpixel_gamma: f32,
-    subpixel_contrast: f32,
-    subpixel_bg_luma: f32,
-    subpixel_inverse_bg_luma: f32,
+    text_blend: epaint::text::GlyphBlend,
 
-    /// `[light_text, dark_text]` render-time grayscale exponents, `[0, 0]` when the atlas
-    /// holds final alpha.
-    gray_text_gamma: [f32; 2],
+    /// The atlas holds raw grayscale coverage.
+    gray_text_at_blend: bool,
 
     index_buffer: SlicedBuffer,
     vertex_buffer: SlicedBuffer,
@@ -367,56 +353,15 @@ impl Renderer {
             .is_some_and(|pipelines| pipelines.lcd.is_some())
     }
 
-    /// Publish the atlas contract and the user's text-weight choice for the next frame.
+    /// Follow the options the font atlas was rasterized with, from the next frame on.
     ///
-    /// RGB/BGR is a blend-time swap because the atlas is always filtered in RGB signal
-    /// order. Contrast is the renderer's coverage-weight curve, and gamma drives the
-    /// foreground-luminance weight compensation on non-sRGB targets.
-    pub fn set_subpixel_text_options(
-        &mut self,
-        mode: epaint::text::SubpixelMode,
-        gamma: f32,
-        contrast: f32,
-    ) {
-        self.subpixel_mode = mode;
-        self.subpixel_gamma = normalized_gamma(gamma);
-        self.subpixel_contrast = normalized_contrast(contrast);
-    }
-
-    /// Publish the expected sRGB background luminance (`0.0..=1.0`) for calibrated LCD
-    /// blending, or a negative value to use foreground-only polarity estimation.
-    pub fn set_subpixel_background_luma(&mut self, bg_luma: f32) {
-        self.subpixel_bg_luma = normalized_bg_luma(bg_luma);
-    }
-
-    /// Publish the expected luminance under opposite-polarity text (`0.0..=1.0`), or a
-    /// negative value when unknown.
-    pub fn set_subpixel_inverse_background_luma(&mut self, luma: f32) {
-        self.subpixel_inverse_bg_luma = normalized_bg_luma(luma);
-    }
-
-    /// Publish the render-time grayscale curve of a raw-coverage atlas
-    /// ([`epaint::FontColorTransferFunction::render_time_exponents`]), or `None` when the
-    /// atlas already holds final alpha.
-    pub fn set_gray_text_gamma(&mut self, exponents: Option<[f32; 2]>) {
-        self.gray_text_gamma = exponents.map_or([0.0; 2], |[light, dark]| {
-            let sanitize = |e: f32| {
-                if e.is_finite() {
-                    e.clamp(0.25, 4.0)
-                } else {
-                    1.0
-                }
-            };
-            [sanitize(light), sanitize(dark)]
-        });
-    }
-
-    /// Publish everything text blending needs from the font atlas's own options.
+    /// Pass the atlas's own options and not a copy from the style. What a texel means depends on
+    /// them, so a mismatch draws wrong colours.
     pub fn set_text_options(&mut self, options: &epaint::text::TextOptions) {
-        self.set_subpixel_text_options(options.subpixel, options.text_gamma, options.text_contrast);
-        self.set_subpixel_background_luma(options.text_background_luma);
-        self.set_subpixel_inverse_background_luma(options.text_inverse_background_luma);
-        self.set_gray_text_gamma(options.color_transfer_function.render_time_exponents());
+        self.subpixel_mode = options.subpixel;
+        self.text_blend = options.into();
+        self.gray_text_at_blend =
+            options.color_transfer_function == epaint::FontColorTransferFunction::AtBlend;
     }
 
     /// Creates a renderer for a egui UI.
@@ -440,13 +385,10 @@ impl Renderer {
                 dithering: u32::from(options.dithering),
                 predictable_texture_filtering: u32::from(options.predictable_texture_filtering),
                 subpixel_order: subpixel_order_code(epaint::text::SubpixelMode::Off),
-                subpixel_contrast: 0.5,
-                subpixel_gamma: 1.8,
-                subpixel_bg_luma: -1.0,
-                gray_text_gamma_light: 0.0,
-                gray_text_gamma_dark: 0.0,
+                text_contrast: 0.0,
+                text_grayscale_contrast: -1.0,
                 font_atlas: 0,
-                subpixel_inverse_bg_luma: -1.0,
+                text_gamma_ratios: [0.0; 4],
             }]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -457,13 +399,10 @@ impl Renderer {
                 dithering: u32::from(options.dithering),
                 predictable_texture_filtering: u32::from(options.predictable_texture_filtering),
                 subpixel_order: subpixel_order_code(epaint::text::SubpixelMode::Off),
-                subpixel_contrast: 0.5,
-                subpixel_gamma: 1.8,
-                subpixel_bg_luma: -1.0,
-                gray_text_gamma_light: 0.0,
-                gray_text_gamma_dark: 0.0,
+                text_contrast: 0.0,
+                text_grayscale_contrast: -1.0,
                 font_atlas: 1,
-                subpixel_inverse_bg_luma: -1.0,
+                text_gamma_ratios: [0.0; 4],
             }]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -576,11 +515,8 @@ impl Renderer {
             font_atlas_has_subpixel: false,
             lcd_atlas_degraded_warned: false,
             subpixel_mode: epaint::text::SubpixelMode::Off,
-            subpixel_gamma: 1.8,
-            subpixel_contrast: 0.5,
-            subpixel_bg_luma: -1.0,
-            subpixel_inverse_bg_luma: -1.0,
-            gray_text_gamma: [0.0; 2],
+            text_blend: (&epaint::text::TextOptions::default()).into(),
+            gray_text_at_blend: false,
             vertex_buffer: SlicedBuffer {
                 buffer: create_vertex_buffer(device, VERTEX_BUFFER_START_CAPACITY),
                 slices: Vec::with_capacity(64),
@@ -1463,13 +1399,14 @@ impl Renderer {
             dithering: u32::from(self.options.dithering),
             predictable_texture_filtering: u32::from(self.options.predictable_texture_filtering),
             subpixel_order: subpixel_order_code(self.subpixel_mode),
-            subpixel_contrast: self.subpixel_contrast,
-            subpixel_gamma: self.subpixel_gamma,
-            subpixel_bg_luma: self.subpixel_bg_luma,
-            gray_text_gamma_light: self.gray_text_gamma[0],
-            gray_text_gamma_dark: self.gray_text_gamma[1],
+            text_contrast: self.text_blend.contrast(),
+            text_grayscale_contrast: if self.gray_text_at_blend {
+                self.text_blend.grayscale_contrast()
+            } else {
+                -1.0
+            },
             font_atlas: 0,
-            subpixel_inverse_bg_luma: self.subpixel_inverse_bg_luma,
+            text_gamma_ratios: self.text_blend.gamma_ratios(),
         };
         if uniform_buffer_content != self.previous_uniform_buffer_content {
             profiling::scope!("update uniforms");

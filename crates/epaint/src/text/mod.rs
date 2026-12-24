@@ -15,6 +15,7 @@ mod font_tweak;
 mod fonts;
 mod galley_cache;
 mod glyph_atlas;
+mod glyph_blend;
 mod glyph_rasterizer;
 mod index;
 mod styled_metrics;
@@ -30,6 +31,7 @@ pub use {
     font_tweak::{FontTweak, HintingTarget, SmoothHinting},
     fonts::{Fonts, FontsView, MAX_GLYPH_SIZE, MissingGlyphPolicy, ViewportKey},
     glyph_atlas::UvRect,
+    glyph_blend::GlyphBlend,
     glyph_rasterizer::{
         GlyphBitmap, GlyphRasterizer, GlyphRasterizerRequest, RasterizedGlyph,
         has_emoji_presentation,
@@ -97,40 +99,25 @@ pub struct TextOptions {
     /// Default: `1.0`.
     pub cleartype_level: f32,
 
-    /// CLEARCPU: gamma of the text blend space.
+    /// CLEARCPU: gamma of the alpha correction in [`GlyphBlend`], `1.0..=2.2`.
     ///
-    /// Strictly a *blend*-time value -- it does not affect how glyphs are rasterized, so
-    /// changing it invalidates the atlas for nothing. It lives here anyway because this
-    /// is the one channel a renderer can read the text configuration from, and it is only
-    /// ever changed when the user picks a different smoothing profile, which rebuilds the
-    /// atlas regardless.
+    /// Applies to LCD text, and to grayscale text with
+    /// [`crate::FontColorTransferFunction::AtBlend`]. Higher makes light text stronger and dark
+    /// text thinner. `1.0` turns the correction off.
     ///
-    /// Windows' default is 1.8. Lower renders thinner on dark surfaces and heavier on light
-    /// surfaces. The software renderer applies the full nonlinear destination-gamma model;
-    /// the WGPU dual-source path calibrates both `Unorm` and `sRGB` blend weights against
-    /// [`Self::text_background_luma`] (or foreground polarity when negative) to match it
-    /// without framebuffer reads.
+    /// Default: `1.8`, like Windows.
     pub text_gamma: f32,
 
-    /// CLEARCPU: enhanced-contrast boost applied to coverage before blending.
+    /// CLEARCPU: contrast boost of [`GlyphBlend`] for LCD text. Strengthens dark text only.
     ///
-    /// Windows' default is 0.5. Zero renders thinner.
+    /// Default: `0.5`, like Windows.
     pub text_contrast: f32,
 
-    /// CLEARCPU: expected sRGB background luminance (`0.0..=1.0`), or `-1.0` when
-    /// unknown (polarity is then judged against `0.5`).
+    /// CLEARCPU: contrast boost of [`GlyphBlend`] for grayscale text with
+    /// [`crate::FontColorTransferFunction::AtBlend`]. Strengthens dark text only.
     ///
-    /// Two consumers: the GPU fixed-function LCD blend calibrates against it, and
-    /// [`crate::FontColorTransferFunction::PolarityGamma`] uses it to decide whether a text
-    /// colour is light-on-dark or dark-on-light.
-    pub text_background_luma: f32,
-
-    /// CLEARCPU: expected sRGB luminance (`0.0..=1.0`) of the surface under text whose
-    /// polarity opposes [`Self::text_background_luma`] -- light text in a light theme sits on
-    /// a dark toast or badge, not on the page -- or `-1.0` when unknown (the GPU LCD blend
-    /// then assumes the pure black/white endpoint). When known, text polarity splits at the
-    /// midpoint of the two surfaces ([`crate::polarity_split`]).
-    pub text_inverse_background_luma: f32,
+    /// Default: `1.0`, like Windows.
+    pub text_grayscale_contrast: f32,
 }
 
 impl Default for TextOptions {
@@ -145,8 +132,7 @@ impl Default for TextOptions {
             cleartype_level: 1.0,
             text_gamma: 1.8,
             text_contrast: 0.5,
-            text_background_luma: -1.0,
-            text_inverse_background_luma: -1.0,
+            text_grayscale_contrast: 1.0,
         }
     }
 }

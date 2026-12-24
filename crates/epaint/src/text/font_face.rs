@@ -10,7 +10,7 @@ use skrifa::{GlyphId, MetadataProvider as _};
 use vello_cpu::{color, kurbo};
 
 use crate::{
-    ColorImage, TextOptions,
+    ColorImage, FontColorTransferFunction, TextOptions,
     text::{
         FontTweak, GlyphBitmap, VariationCoords,
         font_data::Blob,
@@ -166,9 +166,13 @@ impl FontCell {
             return None;
         }
 
-        // CLEARCPU: per-channel coverage. The grayscale path below is upstream's.
+        // CLEARCPU: per-channel coverage, and exact grayscale coverage. The path below is
+        // upstream's.
         if !options.subpixel.is_off() {
-            return rasterize_subpixel(&path, bounds, options);
+            return rasterize_subpixel(&flatten_curves(&path), bounds, options);
+        }
+        if options.color_transfer_function == FontColorTransferFunction::AtBlend {
+            path = flatten_curves(&path);
         }
 
         let mut ctx = vello_cpu::RenderContext::new_with(width, height, render_settings());
@@ -310,6 +314,17 @@ impl FontCell {
             is_color: true,
         })
     }
+}
+
+/// CLEARCPU: replace the curves of a glyph outline (in pixels) by short lines.
+///
+/// `vello_cpu` does this itself, but its lines may be a quarter of a pixel off the curve. In
+/// small text that makes round strokes visibly thinner outside and thicker inside.
+fn flatten_curves(path: &kurbo::BezPath) -> kurbo::BezPath {
+    const TOLERANCE_PX: f64 = 0.01;
+    let mut flat = kurbo::BezPath::new();
+    kurbo::flatten(path, TOLERANCE_PX, |element| flat.push(element));
+    flat
 }
 
 /// CLEARCPU: rasterize one glyph outline with per-channel (LCD) coverage.
@@ -903,6 +918,93 @@ mod tests {
             super::lcd_aware_hinting_target(Target::Mono, true, true),
             Target::Mono
         );
+    }
+
+    /// Coverage of one glyph on a 24x24 point canvas, sampled with 8x8 texels per point.
+    ///
+    /// At 8 pixels per point the texels are the pixels, at 1 pixel per point each pixel fills 64.
+    #[cfg(feature = "default_fonts")]
+    fn coverage(ppp: f32, text_options: crate::TextOptions) -> Vec<f32> {
+        use crate::text::{FontDefinitions, FontId, Fonts, subpixel::is_lcd_texel};
+
+        let mut fonts = Fonts::new(text_options, FontDefinitions::default());
+        let galley = fonts.with_pixels_per_point(ppp).layout_no_wrap(
+            "O".to_owned(),
+            FontId::proportional(14.0),
+            crate::Color32::WHITE,
+        );
+        let uv = galley.rows[0].row.glyphs[0].uv_rect;
+        let atlas = fonts.image();
+        let to_px = |points: f32| (points * ppp).round() as i32;
+        // The offset is relative to the baseline: move the glyph down into the canvas.
+        let (left, top) = (
+            to_px(uv.offset.x) + to_px(4.0),
+            to_px(uv.offset.y) + to_px(18.0),
+        );
+        let texels_per_px = 8 / ppp as i32;
+        (0..192 * 192)
+            .map(|i| {
+                let (x, y) = (
+                    i % 192 / texels_per_px - left,
+                    i / 192 / texels_per_px - top,
+                );
+                let (w, h) = (uv.max[0] - uv.min[0], uv.max[1] - uv.min[1]);
+                if x < 0 || y < 0 || x >= i32::from(w) || y >= i32::from(h) {
+                    return 0.0;
+                }
+                let pos = (
+                    uv.min[0] as usize + x as usize,
+                    uv.min[1] as usize + y as usize,
+                );
+                let texel = atlas[pos];
+                if is_lcd_texel(texel) {
+                    (f32::from(texel.r()) + f32::from(texel.g()) + f32::from(texel.b())) / 3.0
+                } else {
+                    f32::from(texel.a())
+                }
+            })
+            .collect()
+    }
+
+    /// Regression: `vello_cpu` draws curves up to a quarter of a pixel off. At text sizes that
+    /// changed the coverage of round letters by about 20 of 255.
+    #[cfg(feature = "default_fonts")]
+    #[test]
+    fn small_round_glyphs_have_exact_coverage() {
+        use crate::{FontColorTransferFunction, TextOptions, text::SubpixelMode};
+
+        let at_blend = TextOptions {
+            font_hinting: false,
+            color_transfer_function: FontColorTransferFunction::AtBlend,
+            ..Default::default()
+        };
+        // The same letter eight times larger, averaged over each small pixel.
+        let exact = coverage(8.0, at_blend);
+        let pixel_mean = |canvas: &[f32], x: usize, y: usize| {
+            let sum: f32 = (0..64)
+                .map(|i| canvas[(y * 8 + i / 8) * 192 + x * 8 + i % 8])
+                .sum();
+            sum / 64.0
+        };
+        let small = coverage(1.0, at_blend);
+        let worst = (0..24 * 24)
+            .map(|i| {
+                (pixel_mean(&small, i % 24, i / 24) - pixel_mean(&exact, i % 24, i / 24)).abs()
+            })
+            .fold(0.0, f32::max);
+        assert!(exact.iter().any(|&c| c > 200.0), "nothing was drawn");
+        assert!(worst < 6.0, "coverage is off by {worst} of 255");
+
+        // LCD coverage is filtered across pixels, so compare the total only.
+        let lcd = coverage(
+            1.0,
+            TextOptions {
+                subpixel: SubpixelMode::Rgb,
+                ..at_blend
+            },
+        );
+        let (lcd, exact) = (lcd.iter().sum::<f32>(), exact.iter().sum::<f32>());
+        assert!((lcd / exact - 1.0).abs() < 0.01, "LCD ink {}", lcd / exact);
     }
 
     #[test]
