@@ -702,23 +702,6 @@ impl ContextImpl {
         if let std::collections::hash_map::Entry::Vacant(entry) = builders.entry(id) {
             entry.insert(Default::default());
 
-            /// Find the first ancestor that already has an accesskit node.
-            fn find_accesskit_parent(
-                parent_map: &IdMap<Id>,
-                node_map: &IdMap<accesskit::Node>,
-                id: Id,
-            ) -> Option<Id> {
-                if let Some(parent_id) = parent_map.get(&id) {
-                    if node_map.contains_key(parent_id) {
-                        Some(*parent_id)
-                    } else {
-                        find_accesskit_parent(parent_map, node_map, *parent_id)
-                    }
-                } else {
-                    None
-                }
-            }
-
             let parent_id = find_accesskit_parent(&state.parent_map, builders, id)
                 .unwrap_or_else(crate::accesskit_root_id);
 
@@ -1708,7 +1691,7 @@ impl Context {
         .map(|widget_rect| self.get_response(widget_rect))
     }
 
-    /// Hit-test the widgets of the previous pass at `pos`.
+    /// Hit-test the widgets of the previous pass at `pos` in the current viewport.
     ///
     /// CLEARCPU (#11): answers "would the hovered widgets change if the
     /// pointer were at `pos`?" between frames, without running a pass, by
@@ -1718,8 +1701,20 @@ impl Context {
     /// interaction are filtered out.
     #[must_use]
     pub fn hit_test_last_pass(&self, pos: Pos2) -> crate::WidgetHits {
+        self.hit_test_last_pass_for(self.viewport_id(), pos)
+    }
+
+    /// Hit-test the widgets of the previous pass at `pos` in `viewport_id`.
+    ///
+    /// CLEARCPU (#11): viewport-scoped variant of [`Self::hit_test_last_pass`] for
+    /// integrations handling events on secondary viewports outside `Context::run`.
+    #[must_use]
+    pub fn hit_test_last_pass_for(&self, viewport_id: ViewportId, pos: Pos2) -> crate::WidgetHits {
         self.read(|ctx| {
-            let Some(viewport) = ctx.viewports.get(&ctx.viewport_id()) else {
+            let Some(viewport) = ctx.viewports.get(&viewport_id) else {
+                return crate::WidgetHits::default();
+            };
+            let Some(areas) = ctx.memory.areas_for(viewport_id) else {
                 return crate::WidgetHits::default();
             };
             // Areas that are not interactable are click-through: skip them in
@@ -1728,9 +1723,9 @@ impl Context {
                 .prev_pass
                 .widgets
                 .layer_ids()
-                .filter(|layer_id| ctx.memory.areas().is_interactable(*layer_id))
+                .filter(|layer_id| areas.is_interactable(*layer_id))
                 .collect();
-            layers.sort_by(|&a, &b| ctx.memory.areas().compare_order(a, b));
+            layers.sort_by(|&a, &b| areas.compare_order(a, b));
             let interact_radius = ctx.memory.options.style().interaction.interact_radius;
             crate::hit_test::hit_test(
                 &viewport.prev_pass.widgets,
@@ -4331,6 +4326,9 @@ impl Context {
     /// Attach a custom-painted accessible node to its semantic parent.
     /// Register the relationship before creating the child node.
     pub fn register_accesskit_parent(&self, id: Id, parent_id: Id) {
+        if id == parent_id {
+            return;
+        }
         // CLEARCPU (#25): skip acquiring the write lock when AccessKit has never been enabled.
         if !self
             .0
@@ -4344,10 +4342,21 @@ impl Context {
                 let old = state.parent_map.insert(id, parent_id);
                 if old != Some(parent_id) && state.nodes.contains_key(&id) {
                     let child = id.accesskit_id();
-                    if let Some((_, previous)) = state
+                    let target_parent = find_accesskit_parent(&state.parent_map, &state.nodes, id)
+                        .unwrap_or_else(crate::accesskit_root_id);
+                    if !state.nodes.contains_key(&target_parent) {
+                        return;
+                    }
+                    let current_parent = state
                         .nodes
-                        .iter_mut()
+                        .iter()
                         .find(|(_, node)| node.children().contains(&child))
+                        .map(|(pid, _)| *pid);
+                    if current_parent == Some(target_parent) {
+                        return;
+                    }
+                    if let Some(prev_id) = current_parent
+                        && let Some(previous) = state.nodes.get_mut(&prev_id)
                     {
                         let children: Vec<_> = previous
                             .children()
@@ -4357,7 +4366,7 @@ impl Context {
                             .collect();
                         previous.set_children(children);
                     }
-                    if let Some(parent) = state.nodes.get_mut(&parent_id) {
+                    if let Some(parent) = state.nodes.get_mut(&target_parent) {
                         parent.push_child(child);
                     }
                 }
@@ -5173,6 +5182,26 @@ fn flatten_labelled_by(nodes: &mut [(accesskit::NodeId, accesskit::Node)]) {
     }
 }
 
+/// Find the first ancestor of `id` that already has an AccessKit node, guarding against cycles.
+fn find_accesskit_parent(
+    parent_map: &IdMap<Id>,
+    node_map: &IdMap<accesskit::Node>,
+    id: Id,
+) -> Option<Id> {
+    let mut current = id;
+    for _ in 0..=parent_map.len() {
+        let parent_id = *parent_map.get(&current)?;
+        if parent_id == id {
+            return None;
+        }
+        if node_map.contains_key(&parent_id) {
+            return Some(parent_id);
+        }
+        current = parent_id;
+    }
+    None
+}
+
 #[cfg(test)]
 mod test {
     use crate::{FontDefinitions, Panel};
@@ -5644,5 +5673,50 @@ mod test {
 
         ctx.disable_accesskit();
         assert!(!ctx.is_accesskit_enabled(), "disabled mirror updated");
+    }
+
+    #[test]
+    fn test_register_accesskit_parent_never_orphans_existing_node() {
+        let ctx = Context::default();
+        ctx.set_fonts(FontDefinitions::empty());
+        ctx.enable_accesskit();
+
+        let parent = crate::Id::unique("parent");
+        let missing_intermediate = crate::Id::unique("missing");
+        let child = crate::Id::unique("child");
+
+        let output = ctx.run_ui(Default::default(), |ui| {
+            let c = ui.ctx();
+            c.accesskit_node_builder(parent, |n| n.set_label("parent"));
+            c.accesskit_node_builder(child, |n| n.set_label("child"));
+
+            // Reparent to an existing parent node moves `child` under `parent`.
+            c.register_accesskit_parent(child, parent);
+
+            // Reparenting through an intermediate id with no node yet must resolve to
+            // the nearest existing ancestor (`parent`) rather than orphaning `child`.
+            c.register_accesskit_parent(missing_intermediate, parent);
+            c.register_accesskit_parent(child, missing_intermediate);
+
+            // Self-parenting is ignored and keeps the node attached.
+            c.register_accesskit_parent(child, child);
+        });
+
+        let update = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let parent_node = update
+            .nodes
+            .iter()
+            .find(|(nid, _)| *nid == parent.accesskit_id())
+            .map(|(_, node)| node)
+            .expect("parent node");
+        assert!(
+            parent_node.children().contains(&child.accesskit_id()),
+            "child must remain attached to its nearest existing ancestor"
+        );
+        output.drop_without_applying_deltas();
     }
 }
