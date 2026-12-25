@@ -262,10 +262,6 @@ impl Default for RendererOptions {
 struct Pipelines {
     main: wgpu::RenderPipeline,
 
-    /// Draws [`Primitive::Clear`]: overwrites the pixels inside the scissor rect with transparent
-    /// black, without blending.
-    clear: wgpu::RenderPipeline,
-
     /// Draws the managed font atlas with per-channel dual-source blending, when the
     /// device, atlas contents and active text mode all allow it.
     lcd: Option<wgpu::RenderPipeline>,
@@ -276,6 +272,11 @@ pub struct Renderer {
     /// CLEARCPU (#16): compiled when first needed and not in [`Self::new`], so that a window
     /// can show its background before. Compiling can take a few hundred milliseconds.
     pipelines: Option<Pipelines>,
+
+    /// CLEARCPU (#16): draws [`Primitive::Clear`] (overwrites inside the scissor rect with
+    /// transparent black). Compiled lazily in [`Self::update_buffers`] only when a frame
+    /// actually emits [`Primitive::Clear`], saving a shader/pipeline compile at startup.
+    clear_pipeline: Option<wgpu::RenderPipeline>,
     output_color_format: wgpu::TextureFormat,
     uniform_bind_group_layout: wgpu::BindGroupLayout,
 
@@ -510,6 +511,7 @@ impl Renderer {
 
         Self {
             pipelines: None,
+            clear_pipeline: None,
             output_color_format,
             uniform_bind_group_layout,
             font_atlas_has_subpixel: false,
@@ -554,15 +556,6 @@ impl Renderer {
         let start = web_time::Instant::now();
         let options = self.options;
         let output_color_format = self.output_color_format;
-
-        let shader = wgpu::ShaderModuleDescriptor {
-            label: Some("egui"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("egui.wgsl"))),
-        };
-        let module = {
-            profiling::scope!("create_shader_module");
-            device.create_shader_module(shader)
-        };
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("egui_pipeline_layout"),
@@ -644,56 +637,6 @@ impl Renderer {
             })
         };
 
-        let clear_pipeline = || {
-            profiling::scope!("create_clear_pipeline");
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("egui_clear"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("clear.wgsl"))),
-            });
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("egui_clear_pipeline_layout"),
-                bind_group_layouts: &[],
-                immediate_size: 0,
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("egui_clear_pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    entry_point: Some("vs_main"),
-                    module: &module,
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: options
-                    .depth_stencil_format
-                    .map(|format| wgpu::DepthStencilState {
-                        format,
-                        depth_write_enabled: Some(false),
-                        depth_compare: Some(wgpu::CompareFunction::Always),
-                        stencil: wgpu::StencilState::default(),
-                        bias: wgpu::DepthBiasState::default(),
-                    }),
-                multisample: wgpu::MultisampleState {
-                    alpha_to_coverage_enabled: false,
-                    count: options.msaa_samples.max(1),
-                    mask: !0,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: output_color_format,
-                        blend: None, // Overwrite the target instead of blending with it.
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-
         let linear_framebuffer = output_color_format.remove_srgb_suffix() != output_color_format;
         if linear_framebuffer {
             log::warn!(
@@ -706,7 +649,16 @@ impl Renderer {
             dst_factor: wgpu::BlendFactor::One,
             operation: wgpu::BlendOperation::Add,
         };
+        // CLEARCPU (#16): create the `egui.wgsl` shader module inside the parallel task so
+        // its Naga parse and backend compile overlap with `lcd_pipeline`.
         let pipeline = || {
+            let module = {
+                profiling::scope!("create_shader_module");
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("egui"),
+                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("egui.wgsl"))),
+                })
+            };
             create_pipeline(
                 "egui_pipeline",
                 &module,
@@ -796,17 +748,73 @@ impl Renderer {
         };
 
         // CLEARCPU (#16): the error scopes above are per thread, so this one is not affected.
-        let (pipeline, clear_pipeline, lcd_pipeline) =
-            side_by_side(pipeline, clear_pipeline, lcd_pipeline);
+        let (pipeline, lcd_pipeline) = side_by_side(pipeline, lcd_pipeline);
 
         self.pipelines = Some(Pipelines {
             main: pipeline,
-            clear: clear_pipeline,
             lcd: lcd_pipeline,
         });
         log::info!(
             "Compiled the egui pipelines in {:.0} ms",
             start.elapsed().as_secs_f32() * 1000.0
+        );
+    }
+
+    /// CLEARCPU (#16): compile the `Primitive::Clear` pipeline lazily on first use.
+    fn ensure_clear_pipeline(&mut self, device: &wgpu::Device) {
+        if self.clear_pipeline.is_some() {
+            return;
+        }
+        profiling::scope!("create_clear_pipeline");
+        let options = self.options;
+        let output_color_format = self.output_color_format;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("egui_clear"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("clear.wgsl"))),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("egui_clear_pipeline_layout"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        self.clear_pipeline = Some(
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("egui_clear_pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    entry_point: Some("vs_main"),
+                    module: &module,
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: options
+                    .depth_stencil_format
+                    .map(|format| wgpu::DepthStencilState {
+                        format,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::Always),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                multisample: wgpu::MultisampleState {
+                    alpha_to_coverage_enabled: false,
+                    count: options.msaa_samples.max(1),
+                    mask: !0,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: output_color_format,
+                        blend: None, // Overwrite the target instead of blending with it.
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            }),
         );
     }
 
@@ -996,8 +1004,12 @@ impl Renderer {
                         size_in_pixels,
                     );
                     if rect.width > 0 && rect.height > 0 {
+                        let clear_pipeline = self
+                            .clear_pipeline
+                            .as_ref()
+                            .expect("You must call .update_buffers() before .render()");
                         render_pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
-                        render_pass.set_pipeline(&pipelines.clear);
+                        render_pass.set_pipeline(clear_pipeline);
                         render_pass.draw(0..3, 0..1);
                         needs_reset = true;
                     }
@@ -1428,6 +1440,7 @@ impl Renderer {
 
         // Determine how many vertices & indices need to be rendered, and gather prepare callbacks
         let mut callbacks = Vec::new();
+        let mut has_clear = false;
         let (vertex_count, index_count) = {
             profiling::scope!("count_vertices_indices");
             paint_jobs.iter().fold((0, 0), |acc, clipped_primitive| {
@@ -1443,10 +1456,16 @@ impl Renderer {
                         }
                         acc
                     }
-                    Primitive::Clear(_) => acc,
+                    Primitive::Clear(_) => {
+                        has_clear = true;
+                        acc
+                    }
                 }
             })
         };
+        if has_clear {
+            self.ensure_clear_pipeline(device);
+        }
 
         if index_count > 0 {
             profiling::scope!("indices", index_count.to_string().as_str());
