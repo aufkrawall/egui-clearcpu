@@ -521,6 +521,10 @@ pub(crate) struct Focus {
     /// Probably because the user pressed Tab.
     give_to_next: bool,
 
+    /// CLEARCPU: if set, Shift+Tab stepped backward with no prior focusable widget yet;
+    /// `end_pass` wraps focus to the last widget in the top modal layer.
+    give_to_previous: bool,
+
     /// The last widget interested in focus.
     last_interested: Option<Id>,
 
@@ -533,12 +537,9 @@ pub(crate) struct Focus {
     /// The top-most modal layer from the current frame.
     top_modal_layer_current_frame: Option<LayerId>,
 
-    /// Focusable widgets encountered on the current top modal layer, in Tab order.
-    modal_interested: Vec<Id>,
-
-    /// Focusable widgets on layers above the top modal one: the menus and
-    /// pickers the dialog opened, and whatever else is drawn over it.
-    above_modal_interested: Vec<Id>,
+    /// CLEARCPU: focusable widgets encountered during this pass, with their layers,
+    /// partitioned against the final `top_modal_layer_current_frame` in `end_pass`.
+    interested_this_pass: Vec<(LayerId, Id)>,
 
     /// A cache of widget IDs that are interested in focus with their corresponding rectangles.
     focus_widgets_cache: IdMap<Rect>,
@@ -590,8 +591,8 @@ impl Focus {
     }
 
     fn begin_pass(&mut self, new_input: &crate::data::input::RawInput) {
-        self.modal_interested.clear();
-        self.above_modal_interested.clear();
+        self.interested_this_pass.clear();
+        self.give_to_previous = false;
         self.id_two_frames_ago = self.id_previous_frame;
         self.id_previous_frame = self.focused();
         if let Some(widget) = self.widget_next_frame.take() {
@@ -657,23 +658,64 @@ impl Focus {
         }
     }
 
-    pub(crate) fn end_pass(&mut self, used_ids: &IdMap<Rect>) {
-        if self.top_modal_layer_current_frame.is_some() {
+    pub(crate) fn end_pass(&mut self, used_ids: &IdMap<Rect>, areas: Option<&Areas>) {
+        // CLEARCPU: clamp Tab/Shift+Tab traversal inside the final top modal layer
+        // (and any popups/layers stacked above it), using the finalized layer order so
+        // nested modals and modals declared late in the pass behave consistently.
+        if let Some(modal_layer) = self.top_modal_layer_current_frame {
+            let is_allowed_layer = |layer: LayerId| {
+                layer == modal_layer
+                    || areas.is_some_and(|a| {
+                        matches!(
+                            a.compare_order(layer, modal_layer),
+                            core::cmp::Ordering::Equal | core::cmp::Ordering::Greater
+                        )
+                    })
+            };
+            let modal_first = self
+                .interested_this_pass
+                .iter()
+                .find(|(layer, _)| *layer == modal_layer)
+                .map(|(_, id)| *id);
+            let modal_last = self
+                .interested_this_pass
+                .iter()
+                .rev()
+                .find(|(layer, _)| *layer == modal_layer)
+                .map(|(_, id)| *id);
+            let is_allowed_widget = |widget_id: Id| {
+                self.interested_this_pass
+                    .iter()
+                    .any(|(layer, id)| *id == widget_id && is_allowed_layer(*layer))
+            };
+
             if self.give_to_next {
-                self.focused_widget = self
-                    .modal_interested
-                    .first()
-                    .map(|id| FocusWidget::new(*id).via(FocusDirection::Next));
+                self.focused_widget =
+                    modal_first.map(|id| FocusWidget::new(id).via(FocusDirection::Next));
                 self.give_to_next = false;
             }
-            if self.widget_next_frame.is_some_and(|widget| {
-                !self.modal_interested.contains(&widget.id)
-                    && !self.above_modal_interested.contains(&widget.id)
-            }) {
-                self.widget_next_frame = self
-                    .modal_interested
-                    .last()
-                    .map(|id| FocusWidget::new(*id).via(FocusDirection::Previous));
+            if self.give_to_previous {
+                self.widget_next_frame =
+                    modal_last.map(|id| FocusWidget::new(id).via(FocusDirection::Previous));
+                self.give_to_previous = false;
+            }
+            if let Some(widget) = self.widget_next_frame
+                && !is_allowed_widget(widget.id)
+                && (widget.via == FocusDirection::Previous || used_ids.contains_key(&widget.id))
+            {
+                self.widget_next_frame =
+                    modal_last.map(|id| FocusWidget::new(id).via(FocusDirection::Previous));
+            }
+            if let Some(widget) = self.focused_widget
+                && widget.via != FocusDirection::None
+                && !is_allowed_widget(widget.id)
+            {
+                self.focused_widget = match widget.via {
+                    FocusDirection::Previous => {
+                        modal_last.map(|id| FocusWidget::new(id).via(FocusDirection::Previous))
+                    }
+                    _ => modal_first.map(|id| FocusWidget::new(id).via(FocusDirection::Next)),
+                };
             }
         }
         if self.focus_direction.is_cardinal()
@@ -715,9 +757,13 @@ impl Focus {
                 self.reset_focus();
             } else if self.focus_direction == FocusDirection::Previous {
                 // frame-delay so gained_focus works
-                self.widget_next_frame = self
-                    .last_interested
-                    .map(|id| FocusWidget::new(id).via(FocusDirection::Previous));
+                if let Some(prev) = self.last_interested {
+                    self.widget_next_frame =
+                        Some(FocusWidget::new(prev).via(FocusDirection::Previous));
+                } else {
+                    self.widget_next_frame = None;
+                    self.give_to_previous = true;
+                }
                 self.reset_focus();
             }
         } else if self.focus_direction == FocusDirection::Next
@@ -732,9 +778,11 @@ impl Focus {
             && !self.give_to_next
         {
             // nothing has focus and the user pressed Shift+Tab - give focus to the last widgets that wants it:
-            self.focused_widget = self
-                .last_interested
-                .map(|id| FocusWidget::new(id).via(FocusDirection::Previous));
+            if let Some(prev) = self.last_interested {
+                self.focused_widget = Some(FocusWidget::new(prev).via(FocusDirection::Previous));
+            } else {
+                self.give_to_previous = true;
+            }
             self.reset_focus();
         }
 
@@ -859,7 +907,11 @@ impl Memory {
     pub(crate) fn end_pass(&mut self, used_ids: &IdMap<Rect>) {
         self.caches.update();
         self.areas_mut().end_pass();
-        self.focus_mut().end_pass(used_ids);
+        let areas = self.areas.get(&self.viewport_id);
+        self.focus
+            .entry(self.viewport_id)
+            .or_default()
+            .end_pass(used_ids, areas);
 
         // Clean up abandoned popups.
         if let Some(popup) = self.popups.get_mut(&self.viewport_id) {
@@ -880,6 +932,11 @@ impl Memory {
         self.areas
             .get(&self.viewport_id)
             .expect("Memory broken: no area for the current viewport")
+    }
+
+    /// CLEARCPU (#11): access the areas of a specific viewport without switching `viewport_id`.
+    pub(crate) fn areas_for(&self, viewport_id: ViewportId) -> Option<&Areas> {
+        self.areas.get(&viewport_id)
     }
 
     /// Access memory of the [`Area`](crate::containers::area::Area)s, such as `Window`s.
@@ -1014,6 +1071,7 @@ impl Memory {
         if focus.focused() == Some(id) {
             focus.focused_widget = None;
             focus.give_to_next = false;
+            focus.give_to_previous = false;
         }
     }
 
@@ -1033,6 +1091,7 @@ impl Memory {
         focus.focus_direction = direction;
         if direction == FocusDirection::None {
             focus.give_to_next = false;
+            focus.give_to_previous = false;
         }
     }
 
@@ -1075,12 +1134,7 @@ impl Memory {
             return;
         }
         let focus = self.focus_mut();
-        match focus.top_modal_layer_current_frame {
-            Some(modal) if modal == layer_id => focus.modal_interested.push(id),
-            // `allows_interaction` above already refused layers below the modal.
-            Some(_) => focus.above_modal_interested.push(id),
-            None => {}
-        }
+        focus.interested_this_pass.push((layer_id, id));
         focus.interested_in_focus(id);
     }
 
@@ -1673,4 +1727,121 @@ fn set_state_makes_layer_hit_testable() {
 
     let (inside, _) = run_pass(false);
     assert_ne!(inside, Some(layer_id), "gone once no longer registered");
+}
+
+#[test]
+fn modal_focus_wraps_tab_and_shift_tab_including_nested_modals_and_popups() {
+    let tab_input = |shift: bool| RawInput {
+        events: vec![crate::Event::Key {
+            key: crate::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: crate::Modifiers {
+                shift,
+                ..Default::default()
+            },
+        }],
+        ..Default::default()
+    };
+
+    let bg_layer = LayerId::new(Order::Background, Id::unique("bg"));
+    let modal1_layer = LayerId::new(Order::Middle, Id::unique("modal1"));
+    let modal2_layer = LayerId::new(Order::Middle, Id::unique("modal2"));
+    let popup_layer = LayerId::new(Order::Foreground, Id::unique("popup"));
+
+    let bg_id = Id::unique("bg_btn");
+    let m1_a = Id::unique("m1_a");
+    let m1_b = Id::unique("m1_b");
+    let m2_a = Id::unique("m2_a");
+    let m2_b = Id::unique("m2_b");
+    let pop_a = Id::unique("pop_a");
+
+    let mut used = IdMap::default();
+    for id in [bg_id, m1_a, m1_b, m2_a, m2_b, pop_a] {
+        used.insert(id, Rect::from_min_size(crate::Pos2::ZERO, vec2(40.0, 20.0)));
+    }
+    let viewports: ViewportIdSet = core::iter::once(ViewportId::ROOT).collect();
+
+    // Case 1: Shift+Tab on the first widget of a fresh modal when `last_interested` is None
+    // must wrap to the last widget of the modal rather than dropping focus.
+    {
+        let mut mem = Memory::default();
+        mem.request_focus(m1_a);
+        mem.begin_pass(&tab_input(true), &viewports);
+        mem.areas_mut().move_to_top(modal1_layer);
+        mem.set_modal_layer(modal1_layer);
+        mem.interested_in_focus(m1_a, modal1_layer);
+        mem.interested_in_focus(m1_b, modal1_layer);
+        mem.end_pass(&used);
+
+        // Deferred focus applies at next `begin_pass`.
+        mem.begin_pass(&RawInput::default(), &viewports);
+        assert_eq!(mem.focused(), Some(m1_b));
+        assert_eq!(mem.focused_via(), Some(FocusDirection::Previous));
+    }
+
+    // Case 2: Nested modal declared *after* outer modal in the same pass must clamp
+    // Tab/Shift+Tab strictly inside the top (nested) modal.
+    {
+        let mut mem = Memory::default();
+        // Establish layer order: bg < modal1 < modal2.
+        mem.begin_pass(&RawInput::default(), &viewports);
+        mem.areas_mut().move_to_top(bg_layer);
+        mem.areas_mut().move_to_top(modal1_layer);
+        mem.areas_mut().move_to_top(modal2_layer);
+        mem.set_modal_layer(modal1_layer);
+        mem.set_modal_layer(modal2_layer);
+        mem.end_pass(&used);
+
+        // Press Tab from last widget of modal2; modal1 ran earlier in the pass.
+        mem.request_focus(m2_b);
+        mem.begin_pass(&tab_input(false), &viewports);
+        mem.areas_mut().move_to_top(modal1_layer);
+        mem.set_modal_layer(modal1_layer);
+        mem.interested_in_focus(m1_a, modal1_layer);
+        mem.interested_in_focus(m1_b, modal1_layer);
+        mem.areas_mut().move_to_top(modal2_layer);
+        mem.set_modal_layer(modal2_layer);
+        mem.interested_in_focus(m2_a, modal2_layer);
+        mem.interested_in_focus(m2_b, modal2_layer);
+        mem.end_pass(&used);
+        assert_eq!(
+            mem.focused(),
+            Some(m2_a),
+            "Tab off end of nested modal must wrap to nested modal's first widget"
+        );
+    }
+
+    // Case 3: A popup stacked above a modal keeps Shift+Tab focus instead of clamping back
+    // into the modal behind it.
+    {
+        let mut mem = Memory::default();
+        mem.begin_pass(&RawInput::default(), &viewports);
+        mem.areas_mut().move_to_top(modal1_layer);
+        mem.areas_mut().move_to_top(popup_layer);
+        mem.set_modal_layer(modal1_layer);
+        mem.interested_in_focus(m1_a, modal1_layer);
+        mem.interested_in_focus(m1_b, modal1_layer);
+        mem.interested_in_focus(pop_a, popup_layer);
+        mem.end_pass(&used);
+
+        // Focus is on `m1_a` and `last_interested` from previous pass is `pop_a` (above modal).
+        mem.request_focus(m1_a);
+        mem.begin_pass(&tab_input(true), &viewports);
+        mem.areas_mut().move_to_top(modal1_layer);
+        mem.areas_mut().move_to_top(popup_layer);
+        mem.set_modal_layer(modal1_layer);
+        mem.interested_in_focus(m1_a, modal1_layer);
+        mem.interested_in_focus(m1_b, modal1_layer);
+        mem.interested_in_focus(pop_a, popup_layer);
+        mem.end_pass(&used);
+
+        mem.begin_pass(&RawInput::default(), &viewports);
+        assert_eq!(
+            mem.focused(),
+            Some(pop_a),
+            "popup above modal must remain reachable via Shift+Tab"
+        );
+    }
 }
