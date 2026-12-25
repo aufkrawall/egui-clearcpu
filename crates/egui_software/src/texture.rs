@@ -4,6 +4,8 @@ use ecolor::Color32;
 use epaint::textures::{TextureFilter, TextureOptions, TextureWrapMode};
 use epaint::{ImageData, ImageDelta, TextureId};
 
+use crate::math::{floor_exact, round_to_u8};
+
 /// One resident texture: premultiplied sRGB texels plus the sampler state egui asked for.
 pub struct Texture {
     pub pixels: Vec<Color32>,
@@ -74,14 +76,14 @@ impl Texture {
                 let gray = raw.map(lcd_mean_coverage);
                 let top = gray[0] as f32 + (gray[1] as f32 - gray[0] as f32) * fx;
                 let bottom = gray[2] as f32 + (gray[3] as f32 - gray[2] as f32) * fx;
-                let cov = crate::raster::round_to_u8(top + (bottom - top) * fy) as u8;
+                let cov = round_to_u8(top + (bottom - top) * fy) as u8;
                 return LcdAtlasSample::LcdCoverage(cov);
             }
             let converted = raw.map(gray_lcd_texel);
             LcdAtlasSample::Ordinary(bilerp_rgba(converted, fx, fy))
         } else {
-            let x = (u * self.width as f32).floor();
-            let y = (v * self.height as f32).floor();
+            let x = floor_exact(u * self.width as f32);
+            let y = floor_exact(v * self.height as f32);
             let raw = self.texel_wrapped(x as i64, y as i64, false);
             if epaint::text::subpixel::is_lcd_texel(raw) {
                 LcdAtlasSample::LcdCoverage(lcd_mean_coverage(raw))
@@ -99,8 +101,8 @@ impl Texture {
             self.bilinear(u, v, gray_lcd)
         } else {
             // GL samples the texel whose cell contains the coordinate.
-            let x = (u * self.width as f32).floor();
-            let y = (v * self.height as f32).floor();
+            let x = floor_exact(u * self.width as f32);
+            let y = floor_exact(v * self.height as f32);
             self.texel_wrapped(x as i64, y as i64, gray_lcd)
         }
     }
@@ -161,22 +163,6 @@ impl Texture {
     }
 }
 
-/// `x.floor()`, bit for bit, without the libm call baseline x86-64 makes for it.
-///
-/// Below 2^23 every `f32` converts to `i32` and back exactly, so truncating and stepping
-/// down for a negative fraction is the floor; larger magnitudes are already integral (or
-/// non-finite) and take the library path. A `-0.0` comes back as `+0.0`, which is equal
-/// and samples the same texel.
-#[inline(always)]
-fn floor_exact(x: f32) -> f32 {
-    if x.abs() < 8_388_608.0 {
-        let t = x as i32 as f32;
-        if t > x { t - 1.0 } else { t }
-    } else {
-        x.floor()
-    }
-}
-
 #[inline]
 fn bilerp_rgba([c00, c10, c01, c11]: [Color32; 4], fx: f32, fy: f32) -> Color32 {
     let lerp = |a: u8, b: u8, t: f32| a as f32 + (b as f32 - a as f32) * t;
@@ -184,7 +170,7 @@ fn bilerp_rgba([c00, c10, c01, c11]: [Color32; 4], fx: f32, fy: f32) -> Color32 
     for (i, o) in out.iter_mut().enumerate() {
         let top = lerp(c00[i], c10[i], fx);
         let bottom = lerp(c01[i], c11[i], fx);
-        *o = crate::raster::round_to_u8(top + (bottom - top) * fy) as u8;
+        *o = round_to_u8(top + (bottom - top) * fy) as u8;
     }
     Color32::from_rgba_premultiplied(out[0], out[1], out[2], out[3])
 }

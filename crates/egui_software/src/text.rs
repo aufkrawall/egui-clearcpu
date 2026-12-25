@@ -34,9 +34,9 @@
 use ecolor::Color32;
 use epaint::text::SubpixelMode;
 
-use crate::curves::TextCurves;
+use crate::curves::{ColorCurves, TextCurves, div_255};
 use crate::raster::ScreenVertex;
-use crate::target::{PixelRect, Target};
+use crate::target::{PixelRect, Target, pack_rgb};
 use crate::texture::Texture;
 
 /// How close a coordinate must be to an integer to count as pixel-aligned.
@@ -64,6 +64,81 @@ pub fn blit_quad(
     subpixel: SubpixelMode,
     curves: &mut TextCurves,
 ) -> bool {
+    let color = v[0].color;
+    if color != v[1].color || color != v[2].color || color != v[3].color {
+        return false;
+    }
+    let Some(rect) = validate_1to1_quad(v) else {
+        return false;
+    };
+    if rect.is_empty || color.a() == 0 {
+        return true;
+    }
+    // Coverage carries the alpha, so the correction needs the *straight* text colour. The
+    // premultiplied one would darken faded text twice.
+    let [sr, sg, sb, _] = color.to_srgba_unmultiplied();
+    let color_curves = curves.for_color([sr, sg, sb]);
+    blit_rect(
+        target,
+        clip,
+        (rect.x0, rect.y0, rect.x1, rect.y1),
+        (rect.u0, rect.v0),
+        color,
+        [sr, sg, sb],
+        atlas,
+        subpixel,
+        color_curves,
+    );
+    true
+}
+
+/// Same as [`blit_quad`], with `color_curves` and straight `srgb` already hoisted by the
+/// caller across a run of identically coloured glyphs.
+pub(crate) fn blit_quad_prepared(
+    target: &mut Target<'_>,
+    clip: PixelRect,
+    v: &[ScreenVertex; 4],
+    atlas: &Texture,
+    subpixel: SubpixelMode,
+    color_curves: &ColorCurves,
+    srgb: [u8; 3],
+) -> bool {
+    let color = v[0].color;
+    if color != v[1].color || color != v[2].color || color != v[3].color {
+        return false;
+    }
+    let Some(rect) = validate_1to1_quad(v) else {
+        return false;
+    };
+    if rect.is_empty || color.a() == 0 {
+        return true;
+    }
+    blit_rect(
+        target,
+        clip,
+        (rect.x0, rect.y0, rect.x1, rect.y1),
+        (rect.u0, rect.v0),
+        color,
+        srgb,
+        atlas,
+        subpixel,
+        color_curves,
+    );
+    true
+}
+
+struct SnappedQuad {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    u0: i32,
+    v0: i32,
+    is_empty: bool,
+}
+
+#[inline]
+fn validate_1to1_quad(v: &[ScreenVertex; 4]) -> Option<SnappedQuad> {
     let (lt, rt, lb, rb) = (&v[0], &v[1], &v[2], &v[3]);
 
     // Axis-aligned in both position and texture space?
@@ -76,43 +151,69 @@ pub fn blit_quad(
         && near(lt.v, rt.v)
         && near(lb.v, rb.v);
     if !aligned {
-        return false;
-    }
-
-    // A glyph quad carries one colour on all four vertices; anything else is not a glyph.
-    if lt.color != rt.color || lt.color != lb.color || lt.color != rb.color {
-        return false;
+        return None;
     }
 
     // Integer origin and integer, matching extents.
-    let (x0, y0) = (round_if_snapped(lt.x), round_if_snapped(lt.y));
-    let (x1, y1) = (round_if_snapped(rt.x), round_if_snapped(lb.y));
-    let (u0, v0) = (round_if_snapped(lt.u), round_if_snapped(lt.v));
-    let (u1, v1) = (round_if_snapped(rt.u), round_if_snapped(lb.v));
-    let (Some(x0), Some(y0), Some(x1), Some(y1)) = (x0, y0, x1, y1) else {
-        return false;
-    };
-    let (Some(u0), Some(v0), Some(u1), Some(v1)) = (u0, v0, u1, v1) else {
-        return false;
-    };
+    let x0 = round_if_snapped(lt.x)?;
+    let y0 = round_if_snapped(lt.y)?;
+    let x1 = round_if_snapped(rt.x)?;
+    let y1 = round_if_snapped(lb.y)?;
+    let u0 = round_if_snapped(lt.u)?;
+    let v0 = round_if_snapped(lt.v)?;
+    let u1 = round_if_snapped(rt.u)?;
+    let v1 = round_if_snapped(lb.v)?;
     if x1 - x0 != u1 - u0 || y1 - y0 != v1 - v0 {
-        return false; // scaled, not 1:1
+        return None; // scaled, not 1:1
     }
-    if x1 <= x0 || y1 <= y0 {
-        return true; // empty glyph (a space); nothing to draw, but handled
-    }
+    Some(SnappedQuad {
+        x0,
+        y0,
+        x1,
+        y1,
+        u0,
+        v0,
+        is_empty: x1 <= x0 || y1 <= y0,
+    })
+}
 
-    blit_rect(
-        target,
-        clip,
-        (x0, y0, x1, y1),
-        (u0, v0),
-        lt.color,
-        atlas,
-        subpixel,
-        curves,
-    );
-    true
+/// Blend a single non-LCD texel (grayscale glyph or color emoji) in integer arithmetic for
+/// opaque grayscale coverage and exact `blend_over` for translucent/color texels.
+#[inline(always)]
+fn blend_ordinary_texel(
+    texel: Color32,
+    dst: u32,
+    [cr, cg, cb, ca]: [u8; 4],
+    solid_packed: u32,
+    curves: &ColorCurves,
+) -> Option<u32> {
+    let texel = curves.correct_gray(texel);
+    let [tr, tg, tb, ta] = texel.to_array();
+    if (ta | tr | tg | tb) == 0 {
+        return None;
+    }
+    if ca == 255 && tr == ta && tg == ta && tb == ta {
+        if ta == 255 {
+            return Some(solid_packed);
+        }
+        let a = u32::from(ta);
+        let inv_a = 255 - a;
+        let nr = div_255(u32::from(cr) * a + ((dst >> 16) & 0xff) * inv_a);
+        let ng = div_255(u32::from(cg) * a + ((dst >> 8) & 0xff) * inv_a);
+        let nb = div_255(u32::from(cb) * a + (dst & 0xff) * inv_a);
+        return Some((nr << 16) | (ng << 8) | nb);
+    }
+    if ta == 255 && ca == 255 && tr == 255 && tg == 255 && tb == 255 {
+        return Some(solid_packed);
+    }
+    let inv_255 = 1.0f32 / 255.0;
+    let src = [
+        cr as f32 * tr as f32 * inv_255,
+        cg as f32 * tg as f32 * inv_255,
+        cb as f32 * tb as f32 * inv_255,
+        ca as f32 * ta as f32 * inv_255,
+    ];
+    Some(crate::raster::blend_over(src, dst))
 }
 
 /// The blit itself, over an already-validated 1:1 rectangle.
@@ -123,9 +224,10 @@ fn blit_rect(
     (x0, y0, x1, y1): (i32, i32, i32, i32),
     (u0, v0): (i32, i32),
     color: Color32,
+    [sr, sg, sb]: [u8; 3],
     atlas: &Texture,
     subpixel: SubpixelMode,
-    curves: &mut TextCurves,
+    curves: &ColorCurves,
 ) {
     let bounds = clip.intersect(target.bounds()).intersect(PixelRect {
         min_x: x0,
@@ -137,84 +239,178 @@ fn blit_rect(
         return;
     }
 
-    let [cr, cg, cb, ca] = color.to_array();
+    let c_arr @ [cr, cg, cb, ca] = color.to_array();
     if ca == 0 {
         return;
     }
-    // Coverage carries the alpha, so the correction needs the *straight* text colour. The
-    // premultiplied one would darken faded text twice.
-    let [sr, sg, sb, _] = color.to_srgba_unmultiplied();
-    let curves = curves.for_color([sr, sg, sb]);
-    let solid_packed = crate::target::pack_rgb(sr, sg, sb);
-
+    let solid_packed = pack_rgb(sr, sg, sb);
     let atlas_w = atlas.width as i32;
     let atlas_h = atlas.height as i32;
 
-    let is_subpixel = !subpixel.is_off();
-    let swaps_rb = subpixel.swaps_rb();
-    let ordinary_texel = |texel: Color32, dst: u32| -> Option<u32> {
-        let texel = curves.correct_gray(texel);
-        let [tr, tg, tb, ta] = texel.to_array();
-        if (ta | tr | tg | tb) == 0 {
-            return None;
-        }
-        if ta == 255 && ca == 255 && tr == 255 && tg == 255 && tb == 255 {
-            return Some(solid_packed);
-        }
-        let inv_255 = 1.0f32 / 255.0;
-        let src = [
-            cr as f32 * tr as f32 * inv_255,
-            cg as f32 * tg as f32 * inv_255,
-            cb as f32 * tb as f32 * inv_255,
-            ca as f32 * ta as f32 * inv_255,
-        ];
-        Some(crate::raster::blend_over(src, dst))
-    };
+    // Clamp horizontal range against atlas boundaries once for the entire glyph.
+    let x_start = bounds.min_x.max(x0 - u0);
+    let x_end = bounds.max_x.min(x0 - u0 + atlas_w);
+    if x_start >= x_end {
+        return;
+    }
+    let count = (x_end - x_start) as usize;
+    let src_x = (u0 + (x_start - x0)) as usize;
+    let dst_x0 = x_start as usize;
+    let dst_x1 = x_end as usize;
 
-    for y in bounds.min_y..bounds.max_y {
-        let src_y = v0 + (y - y0);
-        if src_y < 0 || src_y >= atlas_h {
-            continue;
-        }
-        let src_row_start = (src_y as usize) * atlas.width;
-        let Some(dst_row) = target.row_mut(y as u32) else {
-            continue;
-        };
+    let y_start = bounds.min_y.max(y0 - v0);
+    let y_end = bounds.max_y.min(y0 - v0 + atlas_h);
+    if y_start >= y_end {
+        return;
+    }
 
-        // Clamp horizontal range against atlas boundaries once per row.
-        let x_start = bounds.min_x.max(x0 - u0);
-        let x_end = bounds.max_x.min(x0 - u0 + atlas_w);
-        if x_start >= x_end {
-            continue;
-        }
-
-        let count = (x_end - x_start) as usize;
-        let src_start = src_row_start + (u0 + (x_start - x0)) as usize;
-        let src_slice = &atlas.pixels[src_start..src_start + count];
-        let dst_slice = &mut dst_row[x_start as usize..x_start as usize + count];
-
-        if is_subpixel {
-            for (&texel, dst) in src_slice.iter().zip(dst_slice.iter_mut()) {
-                if texel == Color32::TRANSPARENT {
-                    continue; // Most of a glyph's rectangle.
-                }
-                if !epaint::text::subpixel::is_lcd_texel(texel) {
-                    if let Some(pixel) = ordinary_texel(texel, *dst) {
-                        *dst = pixel;
+    if !subpixel.is_off() {
+        let swaps_rb = subpixel.swaps_rb();
+        if ca == 255 {
+            if curves.is_achromatic() {
+                let lut = &curves.lcd_tables()[0];
+                let s = u32::from(sr);
+                for y in y_start..y_end {
+                    let src_start = ((v0 + (y - y0)) as usize) * atlas.width + src_x;
+                    let src_slice = &atlas.pixels[src_start..src_start + count];
+                    let Some(dst_row) = target.row_mut(y as u32) else {
+                        continue;
+                    };
+                    let dst_slice = &mut dst_row[dst_x0..dst_x1];
+                    for (&texel, dst) in src_slice.iter().zip(dst_slice.iter_mut()) {
+                        let [tr, tg, tb, ta] = texel.to_array();
+                        if ta == 0 {
+                            if (tr | tg | tb) == 0 {
+                                continue;
+                            }
+                            if (tr & tg & tb) == 255 {
+                                *dst = solid_packed;
+                                continue;
+                            }
+                            let (c_r, c_b) = if swaps_rb { (tb, tr) } else { (tr, tb) };
+                            let ar = u32::from(lut[usize::from(c_r)]);
+                            let ag = u32::from(lut[usize::from(tg)]);
+                            let ab = u32::from(lut[usize::from(c_b)]);
+                            let d = *dst;
+                            let nr = div_255(s * ar + ((d >> 16) & 0xff) * (255 - ar));
+                            let ng = div_255(s * ag + ((d >> 8) & 0xff) * (255 - ag));
+                            let nb = div_255(s * ab + (d & 0xff) * (255 - ab));
+                            *dst = (nr << 16) | (ng << 8) | nb;
+                        } else if let Some(pixel) =
+                            blend_ordinary_texel(texel, *dst, c_arr, solid_packed, curves)
+                        {
+                            *dst = pixel;
+                        }
                     }
-                    continue;
                 }
-                let [tr, tg, tb, _] = texel.to_array();
-                if ca == 255 && tr == 255 && tg == 255 && tb == 255 {
-                    *dst = solid_packed;
-                    continue;
+            } else {
+                for y in y_start..y_end {
+                    let src_start = ((v0 + (y - y0)) as usize) * atlas.width + src_x;
+                    let src_slice = &atlas.pixels[src_start..src_start + count];
+                    let Some(dst_row) = target.row_mut(y as u32) else {
+                        continue;
+                    };
+                    let dst_slice = &mut dst_row[dst_x0..dst_x1];
+                    for (&texel, dst) in src_slice.iter().zip(dst_slice.iter_mut()) {
+                        let [tr, tg, tb, ta] = texel.to_array();
+                        if ta == 0 {
+                            if (tr | tg | tb) == 0 {
+                                continue;
+                            }
+                            if (tr & tg & tb) == 255 {
+                                *dst = solid_packed;
+                                continue;
+                            }
+                            let cov = if swaps_rb { [tb, tg, tr] } else { [tr, tg, tb] };
+                            *dst = curves.blend_lcd_opaque(cov, *dst);
+                        } else if let Some(pixel) =
+                            blend_ordinary_texel(texel, *dst, c_arr, solid_packed, curves)
+                        {
+                            *dst = pixel;
+                        }
+                    }
                 }
-                let coverage = if swaps_rb { [tb, tg, tr] } else { [tr, tg, tb] };
-                *dst = curves.blend_lcd(coverage, ca, *dst);
             }
         } else {
+            // Translucent LCD text (`ca < 255`).
+            for y in y_start..y_end {
+                let src_start = ((v0 + (y - y0)) as usize) * atlas.width + src_x;
+                let src_slice = &atlas.pixels[src_start..src_start + count];
+                let Some(dst_row) = target.row_mut(y as u32) else {
+                    continue;
+                };
+                let dst_slice = &mut dst_row[dst_x0..dst_x1];
+                for (&texel, dst) in src_slice.iter().zip(dst_slice.iter_mut()) {
+                    let [tr, tg, tb, ta] = texel.to_array();
+                    if ta == 0 {
+                        if (tr | tg | tb) == 0 {
+                            continue;
+                        }
+                        let cov = if swaps_rb { [tb, tg, tr] } else { [tr, tg, tb] };
+                        *dst = curves.blend_lcd(cov, ca, *dst);
+                    } else if let Some(pixel) =
+                        blend_ordinary_texel(texel, *dst, c_arr, solid_packed, curves)
+                    {
+                        *dst = pixel;
+                    }
+                }
+            }
+        }
+    } else if ca == 255 {
+        // Opaque grayscale text: pure integer blend with optional gray LUT.
+        let gray_table = curves.gray_table();
+        let src_r = u32::from(cr);
+        let src_g = u32::from(cg);
+        let src_b = u32::from(cb);
+        for y in y_start..y_end {
+            let src_start = ((v0 + (y - y0)) as usize) * atlas.width + src_x;
+            let src_slice = &atlas.pixels[src_start..src_start + count];
+            let Some(dst_row) = target.row_mut(y as u32) else {
+                continue;
+            };
+            let dst_slice = &mut dst_row[dst_x0..dst_x1];
             for (&texel, dst) in src_slice.iter().zip(dst_slice.iter_mut()) {
-                if let Some(pixel) = ordinary_texel(texel, *dst) {
+                let [tr, tg, tb, ta] = texel.to_array();
+                if (ta | tr | tg | tb) == 0 {
+                    continue;
+                }
+                if tr == ta && tg == ta && tb == ta {
+                    let a = match gray_table {
+                        Some(table) => table[usize::from(ta)],
+                        None => ta,
+                    };
+                    if a == 0 {
+                        continue;
+                    }
+                    if a == 255 {
+                        *dst = solid_packed;
+                        continue;
+                    }
+                    let a = u32::from(a);
+                    let inv_a = 255 - a;
+                    let d = *dst;
+                    let nr = div_255(src_r * a + ((d >> 16) & 0xff) * inv_a);
+                    let ng = div_255(src_g * a + ((d >> 8) & 0xff) * inv_a);
+                    let nb = div_255(src_b * a + (d & 0xff) * inv_a);
+                    *dst = (nr << 16) | (ng << 8) | nb;
+                } else if let Some(pixel) =
+                    blend_ordinary_texel(texel, *dst, c_arr, solid_packed, curves)
+                {
+                    *dst = pixel;
+                }
+            }
+        }
+    } else {
+        for y in y_start..y_end {
+            let src_start = ((v0 + (y - y0)) as usize) * atlas.width + src_x;
+            let src_slice = &atlas.pixels[src_start..src_start + count];
+            let Some(dst_row) = target.row_mut(y as u32) else {
+                continue;
+            };
+            let dst_slice = &mut dst_row[dst_x0..dst_x1];
+            for (&texel, dst) in src_slice.iter().zip(dst_slice.iter_mut()) {
+                if let Some(pixel) = blend_ordinary_texel(texel, *dst, c_arr, solid_packed, curves)
+                {
                     *dst = pixel;
                 }
             }
@@ -230,7 +426,7 @@ fn near(a: f32, b: f32) -> bool {
 /// Round to an integer, or `None` if the value is not close enough to one.
 #[inline]
 fn round_if_snapped(v: f32) -> Option<i32> {
-    let r = v.round();
+    let r = crate::math::round_exact(v);
     if (v - r).abs() <= SNAP_EPS && r.abs() < i32::MAX as f32 {
         Some(r as i32)
     } else {
@@ -241,7 +437,6 @@ fn round_if_snapped(v: f32) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::target::pack_rgb;
     use epaint::textures::TextureOptions;
 
     fn vert(x: f32, y: f32, u: f32, v: f32, color: Color32) -> ScreenVertex {

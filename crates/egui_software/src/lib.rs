@@ -48,6 +48,7 @@
 
 mod curves;
 mod damage;
+mod math;
 mod raster;
 mod span;
 mod target;
@@ -59,7 +60,7 @@ pub use target::{PixelRect, Target, clip_rect_to_pixels, pack_rgb};
 pub use texture::{Texture, TextureStore};
 
 use ecolor::Color32;
-use emath::{GuiRounding as _, TSTransform};
+use emath::{Pos2, TSTransform};
 use epaint::text::Galley;
 use epaint::{
     ClippedPrimitive, ClippedShape, ImageDelta, Mesh, PreparedDisc, Primitive, Shape,
@@ -100,6 +101,64 @@ pub struct ShapeContext {
     pub prepared_discs: Vec<PreparedDisc>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct TessKey {
+    pixels_per_point_bits: u32,
+    round_rects_to_pixels: bool,
+    round_text_to_pixels: bool,
+    round_line_segments_to_pixels: bool,
+    coarse_tessellation_culling: bool,
+    feathering: bool,
+    feathering_size_bits: u32,
+    prerasterized_discs: bool,
+    debug_paint_clip_rects: bool,
+    debug_ignore_clip_rects: bool,
+    debug_paint_text_rects: bool,
+    bezier_tolerance_bits: u32,
+    epsilon_bits: u32,
+    validate_meshes: bool,
+    font_tex_size: [usize; 2],
+    prepared_discs_len: usize,
+    prepared_discs_hash: u64,
+}
+
+impl TessKey {
+    fn from_ctx(ctx: &ShapeContext) -> Self {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        for d in &ctx.prepared_discs {
+            for bits in [
+                d.r.to_bits(),
+                d.w.to_bits(),
+                d.uv.min.x.to_bits(),
+                d.uv.min.y.to_bits(),
+                d.uv.max.x.to_bits(),
+                d.uv.max.y.to_bits(),
+            ] {
+                h = (h ^ u64::from(bits)).wrapping_mul(0x1000_0000_01b3);
+            }
+        }
+        Self {
+            pixels_per_point_bits: ctx.pixels_per_point.to_bits(),
+            round_rects_to_pixels: ctx.options.round_rects_to_pixels,
+            round_text_to_pixels: ctx.options.round_text_to_pixels,
+            round_line_segments_to_pixels: ctx.options.round_line_segments_to_pixels,
+            coarse_tessellation_culling: ctx.options.coarse_tessellation_culling,
+            feathering: ctx.options.feathering,
+            feathering_size_bits: ctx.options.feathering_size_in_pixels.to_bits(),
+            prerasterized_discs: ctx.options.prerasterized_discs,
+            debug_paint_clip_rects: ctx.options.debug_paint_clip_rects,
+            debug_ignore_clip_rects: ctx.options.debug_ignore_clip_rects,
+            debug_paint_text_rects: ctx.options.debug_paint_text_rects,
+            bezier_tolerance_bits: ctx.options.bezier_tolerance.to_bits(),
+            epsilon_bits: ctx.options.epsilon.to_bits(),
+            validate_meshes: ctx.options.validate_meshes,
+            font_tex_size: ctx.font_tex_size,
+            prepared_discs_len: ctx.prepared_discs.len(),
+            prepared_discs_hash: h,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Painter {
     textures: TextureStore,
@@ -116,6 +175,13 @@ pub struct Painter {
     damage: damage::DamageTracker,
     /// Reusable scratch buffer for flattened shape bounds during damage planning.
     damage_shape_bounds: Vec<PixelRect>,
+    /// Reusable scratch buffer for flattened input shapes.
+    flat_shapes: Vec<ClippedShape>,
+    /// Reusable batch and primitive buffers for tessellating non-fast-path shapes.
+    batch: Vec<ClippedShape>,
+    primitives: Vec<ClippedPrimitive>,
+    /// Cached tessellator, rebuilt only when `ShapeContext` changes.
+    cached_tess: Option<(TessKey, Tessellator)>,
 }
 
 impl Painter {
@@ -229,6 +295,63 @@ impl Painter {
         }
     }
 
+    fn paint_primitives_in_rects(
+        &mut self,
+        target: &mut Target<'_>,
+        pixels_per_point: f32,
+        primitives: &[ClippedPrimitive],
+        dirty_rects: &[PixelRect],
+    ) {
+        let target_bounds = target.bounds();
+        if target_bounds.is_empty() || dirty_rects.is_empty() {
+            return;
+        }
+        for ClippedPrimitive {
+            clip_rect,
+            primitive,
+        } in primitives
+        {
+            let prim_clip = clip_rect_to_pixels(*clip_rect, pixels_per_point, target_bounds);
+            if prim_clip.is_empty() {
+                continue;
+            }
+            match primitive {
+                Primitive::Mesh(mesh) => {
+                    if mesh.indices.is_empty() {
+                        continue;
+                    }
+                    // Hoist `all_white_uv` once per primitive across all dirty rects.
+                    let all_white_uv = mesh.vertices.iter().all(|v| v.uv == epaint::WHITE_UV);
+                    for &dr in dirty_rects {
+                        let clip = prim_clip.intersect(dr);
+                        if !clip.is_empty() {
+                            self.paint_mesh_with_hint(
+                                target,
+                                clip,
+                                pixels_per_point,
+                                mesh,
+                                all_white_uv,
+                            );
+                        }
+                    }
+                }
+                Primitive::Callback(_) => {}
+                Primitive::Clear(rect) => {
+                    let rect = clip_rect.intersect(*rect);
+                    let clear_clip = clip_rect_to_pixels(rect, pixels_per_point, target_bounds);
+                    if !clear_clip.is_empty() {
+                        for &dr in dirty_rects {
+                            let clip = clear_clip.intersect(dr);
+                            if !clip.is_empty() {
+                                target.fill_rect(clip, 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Paint **untessellated** shapes, intercepting text so glyphs are blitted directly.
     ///
     /// This is the entry point the `Software` renderer uses. [`Painter::paint`] remains
@@ -244,10 +367,13 @@ impl Painter {
         ctx: &ShapeContext,
         shapes: Vec<ClippedShape>,
     ) {
-        let mut flat_shapes = Vec::with_capacity(shapes.len());
+        let mut flat_shapes = core::mem::take(&mut self.flat_shapes);
+        flat_shapes.clear();
         flatten_clipped_shapes(shapes, &mut flat_shapes);
         let bounds = target.bounds();
-        self.paint_flat_shapes_in_rects(target, ctx, flat_shapes, None, &[bounds]);
+        self.paint_flat_shapes_in_rects(target, ctx, &mut flat_shapes, None, &[bounds]);
+        flat_shapes.clear();
+        self.flat_shapes = flat_shapes;
     }
 
     /// Clear and repaint only the tiles whose shapes or render state changed
@@ -286,7 +412,8 @@ impl Painter {
         force_full: bool,
         buffer_age: u8,
     ) -> DamageStats {
-        let mut flat_shapes = Vec::with_capacity(shapes.len());
+        let mut flat_shapes = core::mem::take(&mut self.flat_shapes);
+        flat_shapes.clear();
         flatten_clipped_shapes(shapes, &mut flat_shapes);
         let bounds = target.bounds();
         let clear_bgrx = pack_rgb(clear.r(), clear.g(), clear.b());
@@ -312,16 +439,25 @@ impl Painter {
         );
         if !stats.dirty_rects.is_empty() {
             for &rect in &stats.dirty_rects {
-                target.fill_rect(rect, clear_bgrx);
+                let clear_rect = if self.text_mode == TextMode::Blit {
+                    uncovered_clear_rect(rect, &flat_shapes, &shape_bounds, ctx)
+                } else {
+                    rect
+                };
+                if !clear_rect.is_empty() {
+                    target.fill_rect(clear_rect, clear_bgrx);
+                }
             }
             self.paint_flat_shapes_in_rects(
                 target,
                 ctx,
-                flat_shapes,
+                &mut flat_shapes,
                 Some(&shape_bounds),
                 &stats.dirty_rects,
             );
         }
+        flat_shapes.clear();
+        self.flat_shapes = flat_shapes;
         self.damage_shape_bounds = shape_bounds;
         stats
     }
@@ -337,29 +473,60 @@ impl Painter {
         self.damage.forget_last_frame();
     }
 
+    fn take_tessellator(&mut self, ctx: &ShapeContext) -> (TessKey, Tessellator) {
+        let key = TessKey::from_ctx(ctx);
+        if let Some((cached_key, tess)) = self.cached_tess.take()
+            && cached_key == key
+        {
+            return (cached_key, tess);
+        }
+        (key, Self::tessellator(ctx))
+    }
+
     fn paint_flat_shapes_in_rects(
         &mut self,
         target: &mut Target<'_>,
         ctx: &ShapeContext,
-        flat_shapes: Vec<ClippedShape>,
+        flat_shapes: &mut Vec<ClippedShape>,
         shape_bounds: Option<&[PixelRect]>,
         dirty_rects: &[PixelRect],
     ) {
-        let mut tess = Self::tessellator(ctx);
+        let (tess_key, mut tess) = self.take_tessellator(ctx);
 
         if self.text_mode == TextMode::Tessellate {
-            let primitives = tess.tessellate_shapes(flat_shapes);
-            for &dr in dirty_rects {
-                self.paint_with_scissor(target, ctx.pixels_per_point, &primitives, dr);
-            }
+            let primitives = tess.tessellate_shapes(core::mem::take(flat_shapes));
+            self.paint_primitives_in_rects(target, ctx.pixels_per_point, &primitives, dirty_rects);
+            self.cached_tess = Some((tess_key, tess));
             return;
         }
 
         let bounds = target.bounds();
-        let mut batch: Vec<ClippedShape> = Vec::new();
-        let mut primitives: Vec<ClippedPrimitive> = Vec::new();
+        let mut batch = core::mem::take(&mut self.batch);
+        batch.clear();
+        let mut primitives = core::mem::take(&mut self.primitives);
+        primitives.clear();
 
-        for (idx, clipped) in flat_shapes.into_iter().enumerate() {
+        let flush_batch = |painter: &mut Self,
+                           target: &mut Target<'_>,
+                           tess: &mut Tessellator,
+                           batch: &mut Vec<ClippedShape>,
+                           primitives: &mut Vec<ClippedPrimitive>| {
+            if batch.is_empty() {
+                return;
+            }
+            for shape in batch.drain(..) {
+                tess.tessellate_clipped_shape(shape, primitives);
+            }
+            painter.paint_primitives_in_rects(
+                target,
+                ctx.pixels_per_point,
+                primitives,
+                dirty_rects,
+            );
+            primitives.clear();
+        };
+
+        for (idx, clipped) in flat_shapes.drain(..).enumerate() {
             if let Some(sb) = shape_bounds
                 && !dirty_rects
                     .iter()
@@ -379,10 +546,7 @@ impl Painter {
             let is_blittable_text =
                 in_place && matches!(&clipped.shape, Shape::Text(t) if t.angle == 0.0);
 
-            // A plain pixel-aligned rect is a span fill, not geometry. This is the single
-            // biggest cost in the renderer: panel and window backgrounds alone cover
-            // every pixel, and pushing them through the tessellator and the gouraud
-            // rasterizer spends ~50 operations per pixel computing a constant.
+            // A plain pixel-aligned rect is a span fill, not geometry.
             let fast_rect = match &clipped.shape {
                 Shape::Rect(r) if in_place => {
                     span::fast_rect(r, ctx.pixels_per_point, ctx.options.round_rects_to_pixels)
@@ -390,23 +554,49 @@ impl Painter {
                 _ => None,
             };
 
-            if !is_blittable_text && fast_rect.is_none() {
+            // An axis-aligned, integer-pixel-wide line segment (e.g. 1px table dividers).
+            let fast_line = match &clipped.shape {
+                Shape::LineSegment { points, stroke } if in_place => {
+                    span::fast_line(*points, *stroke, ctx.pixels_per_point, &ctx.options)
+                }
+                _ => None,
+            };
+
+            // An axis-aligned non-font-atlas textured rect (e.g. process/UI icons).
+            let fast_textured = match &clipped.shape {
+                Shape::Rect(r) if in_place && fast_rect.is_none() => span::fast_textured_rect(
+                    r,
+                    ctx.pixels_per_point,
+                    ctx.options.round_rects_to_pixels,
+                ),
+                _ => None,
+            };
+
+            // A large rounded and/or stroked rect split into fast interior fills + small
+            // tessellated corner/border clips.
+            let fast_split = match &clipped.shape {
+                Shape::Rect(r) if in_place && fast_rect.is_none() && fast_textured.is_none() => {
+                    span::fast_rect_interior_split(r, ctx.pixels_per_point, &ctx.options)
+                }
+                _ => None,
+            };
+
+            if !is_blittable_text
+                && fast_rect.is_none()
+                && fast_line.is_none()
+                && fast_textured.is_none()
+                && fast_split.is_none()
+            {
                 batch.push(clipped);
                 continue;
             }
 
-            // Flush everything queued before this, reusing allocations.
-            if !batch.is_empty() {
-                for shape in batch.drain(..) {
-                    tess.tessellate_clipped_shape(shape, &mut primitives);
-                }
-                for &dr in dirty_rects {
-                    self.paint_with_scissor(target, ctx.pixels_per_point, &primitives, dr);
-                }
-                primitives.clear();
-            }
+            flush_batch(self, target, &mut tess, &mut batch, &mut primitives);
 
             let clip = clip_rect_to_pixels(clipped.clip_rect, ctx.pixels_per_point, bounds);
+            if clip.is_empty() {
+                continue;
+            }
 
             if let Some(rect) = fast_rect {
                 let Shape::Rect(r) = &clipped.shape else {
@@ -417,6 +607,76 @@ impl Painter {
                     if !scissored.is_empty() {
                         span::fill(target, scissored, rect, r.fill);
                     }
+                }
+                continue;
+            }
+
+            if let Some(rect) = fast_line {
+                let Shape::LineSegment { stroke, .. } = &clipped.shape else {
+                    unreachable!("fast_line only matches Shape::LineSegment")
+                };
+                for &dr in dirty_rects {
+                    let scissored = clip.intersect(dr);
+                    if !scissored.is_empty() {
+                        span::fill(target, scissored, rect, stroke.color);
+                    }
+                }
+                continue;
+            }
+
+            if let Some(info) = fast_textured {
+                if let Some(tex) = self.textures.get(info.texture_id) {
+                    for &dr in dirty_rects {
+                        let scissored = clip.intersect(dr);
+                        if !scissored.is_empty() {
+                            span::blit_textured_rect(target, scissored, info, tex);
+                        }
+                    }
+                } else {
+                    self.missing_texture_draws += 1;
+                }
+                continue;
+            }
+
+            if let Some(split) = fast_split {
+                for &fill_rect in &split.fill_rects[..split.fill_count] {
+                    for &dr in dirty_rects {
+                        let scissored = clip.intersect(dr);
+                        if !scissored.is_empty() {
+                            span::fill(target, scissored, fill_rect, split.fill);
+                        }
+                    }
+                }
+                // Only tessellate the shape if at least one corner/border region overlaps
+                // the active dirty rects.
+                let mut border_regions = [PixelRect::NOTHING; 4];
+                let mut border_any = false;
+                for (i, &bclip) in split.border_clips[..split.border_count].iter().enumerate() {
+                    let b = bclip.intersect(clip);
+                    border_regions[i] = b;
+                    if !b.is_empty() && dirty_rects.iter().any(|dr| !b.intersect(*dr).is_empty()) {
+                        border_any = true;
+                    }
+                }
+                if border_any {
+                    tess.tessellate_clipped_shape(clipped, &mut primitives);
+                    for &b in &border_regions[..split.border_count] {
+                        if b.is_empty() {
+                            continue;
+                        }
+                        for &dr in dirty_rects {
+                            let scissored = b.intersect(dr);
+                            if !scissored.is_empty() {
+                                self.paint_primitives_in_rects(
+                                    target,
+                                    ctx.pixels_per_point,
+                                    &primitives,
+                                    &[scissored],
+                                );
+                            }
+                        }
+                    }
+                    primitives.clear();
                 }
                 continue;
             }
@@ -432,14 +692,10 @@ impl Painter {
             }
         }
 
-        if !batch.is_empty() {
-            for shape in batch.drain(..) {
-                tess.tessellate_clipped_shape(shape, &mut primitives);
-            }
-            for &dr in dirty_rects {
-                self.paint_with_scissor(target, ctx.pixels_per_point, &primitives, dr);
-            }
-        }
+        flush_batch(self, target, &mut tess, &mut batch, &mut primitives);
+        self.batch = batch;
+        self.primitives = primitives;
+        self.cached_tess = Some((tess_key, tess));
     }
 
     /// A tessellator configured for this frame.
@@ -478,7 +734,10 @@ impl Painter {
 
         let ppp = ctx.pixels_per_point;
         let galley_pos = if ctx.options.round_text_to_pixels {
-            text.pos.round_to_pixels(ppp)
+            Pos2::new(
+                math::round_exact(text.pos.x * ppp) / ppp,
+                math::round_exact(text.pos.y * ppp) / ppp,
+            )
         } else {
             text.pos
         };
@@ -495,6 +754,14 @@ impl Painter {
             return;
         };
 
+        // Hoist `to_srgba_unmultiplied()` + `TextCurves::for_color_index()` across
+        // contiguous runs of identically coloured glyphs within this `TextShape`.
+        let mut cached_color: Option<(Color32, usize, [u8; 3])> = None;
+        let uv_scale = emath::vec2(
+            1.0 / ctx.font_tex_size[0] as f32,
+            1.0 / ctx.font_tex_size[1] as f32,
+        );
+
         for row in &galley.rows {
             if row.visuals.mesh.is_empty() {
                 continue;
@@ -508,17 +775,19 @@ impl Painter {
 
             let mesh = &row.visuals.mesh;
             let glyphs = &row.visuals.glyph_vertex_range;
-
-            // The galley mesh stores UVs in TEXELS, and the two consumers want different
-            // units: the blitter needs texels (normalizing and multiplying back would
-            // throw away the exactness the 1:1 blit relies on), while the triangle
-            // rasterizer samples with normalized coordinates like the GPU does. Feeding
-            // texels to the latter samples far off the edge of the atlas and silently
-            // draws nothing, so the two are kept deliberately separate.
-            let uv_scale = emath::vec2(
-                1.0 / ctx.font_tex_size[0] as f32,
-                1.0 / ctx.font_tex_size[1] as f32,
-            );
+            let resolve_glyph_color = |raw: Color32| -> Color32 {
+                let mut color = if let Some(override_color) = text.override_text_color {
+                    override_color
+                } else if raw == Color32::PLACEHOLDER {
+                    text.fallback_color
+                } else {
+                    raw
+                };
+                if text.opacity_factor < 1.0 {
+                    color = color.gamma_multiply(text.opacity_factor);
+                }
+                color
+            };
             let resolve = |i: usize, normalize_uv: bool| -> ScreenVertex {
                 let v = mesh.vertices[i];
                 let mut color = v.color;
@@ -548,13 +817,109 @@ impl Painter {
                 }
             };
 
-            // Walk triangles in emission order so backgrounds stay under the glyphs and
-            // strike-through stays over them. A glyph quad is four consecutive vertices,
-            // so it is blitted once, when its first triangle appears.
+            // Walk indices in emission order so backgrounds stay under the glyphs and
+            // strike-through stays over them. Standard 4-vertex glyph quads emitted by
+            // `Mesh::add_rect_with_uv` (`[b, b+1, b+2, b+2, b+1, b+3]`) consume both
+            // triangles in one step and reuse the hoisted color curve lookup.
+            let indices = &mesh.indices;
+            let verts = &mesh.vertices;
+            let mut cursor = 0usize;
             let mut last_quad_base: Option<usize> = None;
-            for tri in mesh.indices.as_chunks::<3>().0 {
-                let idx = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-                if idx.iter().any(|i| *i >= mesh.vertices.len()) {
+
+            while cursor + 3 <= indices.len() {
+                if cursor + 6 <= indices.len() {
+                    let b = indices[cursor] as usize;
+                    if glyphs.contains(&b)
+                        && (b - glyphs.start).is_multiple_of(4)
+                        && b + 3 < verts.len()
+                    {
+                        let b32 = b as u32;
+                        let is_standard_quad = (indices[cursor + 1] == b32 + 1
+                            && indices[cursor + 2] == b32 + 2
+                            && indices[cursor + 3] == b32 + 2
+                            && indices[cursor + 4] == b32 + 1
+                            && indices[cursor + 5] == b32 + 3)
+                            || (indices[cursor + 1] == b32 + 1
+                                && indices[cursor + 2] == b32 + 2
+                                && indices[cursor + 3] == b32
+                                && indices[cursor + 4] == b32 + 2
+                                && indices[cursor + 5] == b32 + 3);
+                        if is_standard_quad {
+                            let v0 = verts[b];
+                            let v1 = verts[b + 1];
+                            let v2 = verts[b + 2];
+                            let v3 = verts[b + 3];
+                            if v0.color == v1.color && v0.color == v2.color && v0.color == v3.color
+                            {
+                                let color = resolve_glyph_color(v0.color);
+                                if color.a() == 0 {
+                                    cursor += 6;
+                                    continue;
+                                }
+                                let (curve_idx, srgb) = match cached_color {
+                                    Some((c, idx, srgb)) if c == color => (idx, srgb),
+                                    _ => {
+                                        let [sr, sg, sb, _] = color.to_srgba_unmultiplied();
+                                        let srgb = [sr, sg, sb];
+                                        let idx = self.curves.for_color_index(srgb);
+                                        cached_color = Some((color, idx, srgb));
+                                        (idx, srgb)
+                                    }
+                                };
+                                let quad = [
+                                    ScreenVertex {
+                                        x: (final_row_pos.x + v0.pos.x) * ppp,
+                                        y: (final_row_pos.y + v0.pos.y) * ppp,
+                                        u: v0.uv.x,
+                                        v: v0.uv.y,
+                                        color,
+                                    },
+                                    ScreenVertex {
+                                        x: (final_row_pos.x + v1.pos.x) * ppp,
+                                        y: (final_row_pos.y + v1.pos.y) * ppp,
+                                        u: v1.uv.x,
+                                        v: v1.uv.y,
+                                        color,
+                                    },
+                                    ScreenVertex {
+                                        x: (final_row_pos.x + v2.pos.x) * ppp,
+                                        y: (final_row_pos.y + v2.pos.y) * ppp,
+                                        u: v2.uv.x,
+                                        v: v2.uv.y,
+                                        color,
+                                    },
+                                    ScreenVertex {
+                                        x: (final_row_pos.x + v3.pos.x) * ppp,
+                                        y: (final_row_pos.y + v3.pos.y) * ppp,
+                                        u: v3.uv.x,
+                                        v: v3.uv.y,
+                                        color,
+                                    },
+                                ];
+                                if text::blit_quad_prepared(
+                                    target,
+                                    clip,
+                                    &quad,
+                                    atlas,
+                                    self.subpixel,
+                                    self.curves.get(curve_idx),
+                                    srgb,
+                                ) {
+                                    cursor += 6;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let idx = [
+                    indices[cursor] as usize,
+                    indices[cursor + 1] as usize,
+                    indices[cursor + 2] as usize,
+                ];
+                cursor += 3;
+                if idx.iter().any(|i| *i >= verts.len()) {
                     continue;
                 }
 
@@ -564,7 +929,7 @@ impl Painter {
                     if last_quad_base == Some(base) {
                         continue; // the second triangle of a quad already blitted
                     }
-                    if base + 3 < mesh.vertices.len() {
+                    if base + 3 < verts.len() {
                         let quad = [
                             resolve(base, false),
                             resolve(base + 1, false),
@@ -579,15 +944,10 @@ impl Painter {
                             self.subpixel,
                             &mut self.curves,
                         ) {
-                            // Only mark it consumed once the blit actually happened.
-                            // Marking it before would swallow the quads second triangle
-                            // on the fallback path and draw half of every italic glyph.
                             last_quad_base = Some(base);
                             continue;
                         }
                     }
-                    // Not a clean 1:1 quad (italics, an odd scale): fall through so both
-                    // of its triangles draw through the general path.
                 }
 
                 let vertices = [
@@ -632,17 +992,23 @@ impl Painter {
         if mesh.indices.is_empty() {
             return;
         }
+        let all_white_uv = mesh.vertices.iter().all(|v| v.uv == epaint::WHITE_UV);
+        self.paint_mesh_with_hint(target, clip, pixels_per_point, mesh, all_white_uv);
+    }
+
+    fn paint_mesh_with_hint(
+        &mut self,
+        target: &mut Target<'_>,
+        clip: PixelRect,
+        pixels_per_point: f32,
+        mesh: &Mesh,
+        all_white_uv: bool,
+    ) {
         let Some(texture) = self.textures.get(mesh.texture_id) else {
             self.missing_texture_draws += 1;
             return;
         };
 
-        // egui draws untextured geometry by pointing every vertex at the atlas's white
-        // texel (`WHITE_UV`). Detecting that lets the whole fetch-and-multiply be skipped
-        // for the majority of the UI -- panels, table rows, heat cells -- and the result
-        // is not merely close but exactly equal, because multiplying by an opaque white
-        // texel is the identity.
-        let all_white_uv = mesh.vertices.iter().all(|v| v.uv == epaint::WHITE_UV);
         let sampler = if all_white_uv { None } else { Some(texture) };
 
         for tri in mesh.indices.as_chunks::<3>().0 {
@@ -685,6 +1051,58 @@ impl Painter {
             }
         }
     }
+}
+
+/// Shrink `dr` by any leading opaque `fast_rect`s that overwrite its strips before any
+/// other shape touches them, returning the sub-rectangle that still needs `clear_bgrx`.
+fn uncovered_clear_rect(
+    dr: PixelRect,
+    flat_shapes: &[ClippedShape],
+    shape_bounds: &[PixelRect],
+    ctx: &ShapeContext,
+) -> PixelRect {
+    let mut rem = dr;
+    for (clipped, &sb) in flat_shapes.iter().zip(shape_bounds) {
+        if sb.intersect(rem).is_empty() {
+            continue;
+        }
+        if clipped.transform_after_tessellation == TSTransform::IDENTITY
+            && let Shape::Rect(r) = &clipped.shape
+            && r.fill.a() == 255
+            && span::fast_rect(r, ctx.pixels_per_point, ctx.options.round_rects_to_pixels).is_some()
+        {
+            // For an in-place `fast_rect`, `damage::shape_pixel_bounds` computed `sb` as
+            // `fast.intersect(clip)`, so `sb` is the exact pixel rect written opaquely.
+            let cov = sb;
+            if cov.min_x <= rem.min_x && cov.max_x >= rem.max_x {
+                if cov.min_y <= rem.min_y && cov.max_y >= rem.max_y {
+                    return PixelRect::NOTHING;
+                } else if cov.min_y <= rem.min_y {
+                    rem.min_y = cov.max_y;
+                } else if cov.max_y >= rem.max_y {
+                    rem.max_y = cov.min_y;
+                } else {
+                    break;
+                }
+            } else if cov.min_y <= rem.min_y && cov.max_y >= rem.max_y {
+                if cov.min_x <= rem.min_x {
+                    rem.min_x = cov.max_x;
+                } else if cov.max_x >= rem.max_x {
+                    rem.max_x = cov.min_x;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+            if rem.is_empty() {
+                return PixelRect::NOTHING;
+            }
+        } else {
+            break;
+        }
+    }
+    rem
 }
 
 fn flatten_clipped_shapes(shapes: Vec<ClippedShape>, out: &mut Vec<ClippedShape>) {

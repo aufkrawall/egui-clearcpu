@@ -17,6 +17,9 @@ const CACHED_COLORS: usize = 16;
 pub(crate) struct ColorCurves {
     /// Unmultiplied text colour.
     rgb: [u8; 3],
+    /// True when `rgb[0] == rgb[1] && rgb[1] == rgb[2]`, so all three `lcd` tables are
+    /// identical and blitters can stay inside a single 256-byte table.
+    achromatic: bool,
     /// Alpha for LCD coverage, per channel.
     lcd: [[u8; 256]; 3],
     /// Alpha for grayscale coverage, or `None` if the atlas already holds final alpha.
@@ -26,6 +29,7 @@ pub(crate) struct ColorCurves {
 impl ColorCurves {
     fn new(blend: &GlyphBlend, gray_at_blend: bool, rgb: [u8; 3]) -> Self {
         let text = rgb.map(|c| f32::from(c) / 255.0);
+        let achromatic = rgb[0] == rgb[1] && rgb[1] == rgb[2];
         let mut lcd = [[0; 256]; 3];
         let mut gray = [0; 256];
         for coverage in 0..=255_u8 {
@@ -36,18 +40,74 @@ impl ColorCurves {
             }
             gray[i] = to_u8(blend.grayscale_alpha(c, text));
         }
+        debug_assert!(
+            !achromatic || (lcd[0] == lcd[1] && lcd[1] == lcd[2]),
+            "achromatic text must produce identical per-channel LCD tables"
+        );
         Self {
             rgb,
+            achromatic,
             lcd,
             gray: gray_at_blend.then_some(gray),
         }
     }
 
+    #[inline(always)]
+    pub fn is_achromatic(&self) -> bool {
+        self.achromatic
+    }
+
+    #[inline(always)]
+    pub fn lcd_tables(&self) -> &[[u8; 256]; 3] {
+        &self.lcd
+    }
+
+    #[inline(always)]
+    pub fn gray_table(&self) -> Option<&[u8; 256]> {
+        self.gray.as_ref()
+    }
+
     /// Blend LCD coverage of this text colour, with the text's `opacity`, over an `XRGB` pixel.
     #[inline(always)]
     pub fn blend_lcd(&self, coverage: [u8; 3], opacity: u8, dst: u32) -> u32 {
-        let alpha = |i: usize| self.lcd[i][usize::from(coverage[i])];
-        mix(self.rgb, [alpha(0), alpha(1), alpha(2)], opacity, dst)
+        let alpha = if self.achromatic {
+            let t = &self.lcd[0];
+            [
+                t[usize::from(coverage[0])],
+                t[usize::from(coverage[1])],
+                t[usize::from(coverage[2])],
+            ]
+        } else {
+            [
+                self.lcd[0][usize::from(coverage[0])],
+                self.lcd[1][usize::from(coverage[1])],
+                self.lcd[2][usize::from(coverage[2])],
+            ]
+        };
+        mix(self.rgb, alpha, opacity, dst)
+    }
+
+    /// Fast opaque (`opacity == 255`) LCD blend without the per-pixel opacity branch.
+    #[inline(always)]
+    pub fn blend_lcd_opaque(&self, coverage: [u8; 3], dst: u32) -> u32 {
+        let (ar, ag, ab) = if self.achromatic {
+            let t = &self.lcd[0];
+            (
+                u32::from(t[usize::from(coverage[0])]),
+                u32::from(t[usize::from(coverage[1])]),
+                u32::from(t[usize::from(coverage[2])]),
+            )
+        } else {
+            (
+                u32::from(self.lcd[0][usize::from(coverage[0])]),
+                u32::from(self.lcd[1][usize::from(coverage[1])]),
+                u32::from(self.lcd[2][usize::from(coverage[2])]),
+            )
+        };
+        let nr = div_255(u32::from(self.rgb[0]) * ar + ((dst >> 16) & 0xff) * (255 - ar));
+        let ng = div_255(u32::from(self.rgb[1]) * ag + ((dst >> 8) & 0xff) * (255 - ag));
+        let nb = div_255(u32::from(self.rgb[2]) * ab + (dst & 0xff) * (255 - ab));
+        (nr << 16) | (ng << 8) | nb
     }
 
     /// Turn raw grayscale coverage from the font atlas into alpha.
@@ -158,32 +218,46 @@ impl TextCurves {
 
     /// The tables for text of this unmultiplied colour.
     pub fn for_color(&mut self, rgb: [u8; 3]) -> &ColorCurves {
-        let cached = self.colors.iter().position(|curves| curves.rgb == rgb);
-        let index = cached.unwrap_or_else(|| {
-            let curves = ColorCurves::new(&self.blend, self.gray_at_blend, rgb);
-            if self.colors.len() < CACHED_COLORS {
-                self.colors.push(curves);
-                self.colors.len() - 1
-            } else {
-                let index = self.oldest;
-                self.oldest = (index + 1) % CACHED_COLORS;
-                self.colors[index] = curves;
-                index
-            }
-        });
+        let index = self.for_color_index(rgb);
+        &self.colors[index]
+    }
+
+    /// Look up or build the cached curve table index for `rgb`, so callers painting a run
+    /// of identically coloured glyphs pay the cache lookup once per run.
+    pub fn for_color_index(&mut self, rgb: [u8; 3]) -> usize {
+        self.colors
+            .iter()
+            .position(|curves| curves.rgb == rgb)
+            .unwrap_or_else(|| {
+                let curves = ColorCurves::new(&self.blend, self.gray_at_blend, rgb);
+                if self.colors.len() < CACHED_COLORS {
+                    self.colors.push(curves);
+                    self.colors.len() - 1
+                } else {
+                    let index = self.oldest;
+                    self.oldest = (index + 1) % CACHED_COLORS;
+                    self.colors[index] = curves;
+                    index
+                }
+            })
+    }
+
+    #[inline(always)]
+    pub fn get(&self, index: usize) -> &ColorCurves {
         &self.colors[index]
     }
 }
 
 #[inline]
 fn to_u8(alpha: f32) -> u8 {
-    (alpha * 255.0).round() as u8
+    crate::math::round_to_u8(alpha * 255.0) as u8
 }
 
-/// `value / 255`, rounded to nearest.
+/// `value / 255`, rounded to nearest (exact for every `value` in `0..=65025`, zero divides).
 #[inline(always)]
-fn div_255(value: u32) -> u32 {
-    (value + 127) / 255
+pub(crate) fn div_255(value: u32) -> u32 {
+    let t = value + 128;
+    (t + (t >> 8)) >> 8
 }
 
 #[cfg(test)]
@@ -287,5 +361,27 @@ mod tests {
         let after = curves.for_color([255; 3]).blend_lcd([128; 3], 255, 0);
         assert_eq!(after, 0x0080_8080, "gamma 1 is plain blending");
         assert!(before > after);
+    }
+
+    #[test]
+    fn div_255_fast_is_exact_across_full_product_range() {
+        for v in 0..=65_025_u32 {
+            assert_eq!(super::div_255(v), (v + 127) / 255, "v = {v}");
+        }
+    }
+
+    #[test]
+    fn opaque_lcd_blend_matches_general_blend() {
+        let mut curves = curves(1.8, 0.5);
+        for rgb in [[0, 0, 0], [0xe0, 0xe0, 0xe0], [0x4c, 0xc2, 0xff], [255; 3]] {
+            let color = curves.for_color(rgb);
+            for cov in [[0, 0, 0], [64, 128, 192], [255, 17, 254], [255; 3]] {
+                assert_eq!(
+                    color.blend_lcd_opaque(cov, PAGE),
+                    color.blend_lcd(cov, 255, PAGE),
+                    "rgb={rgb:?} cov={cov:?}"
+                );
+            }
+        }
     }
 }

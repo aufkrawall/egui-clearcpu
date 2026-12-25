@@ -9,13 +9,14 @@
 use std::sync::Arc;
 
 use ecolor::Color32;
-use emath::{GuiRounding as _, Pos2, Rect, Rot2, TSTransform};
+use emath::{Pos2, Rect, Rot2, TSTransform};
 use epaint::text::Galley;
 use epaint::{
     BandShape, CircleShape, ClippedShape, ColorMode, CubicBezierShape, EllipseShape, PathShape,
     PathStroke, QuadraticBezierShape, RectShape, Shape, Stroke, StrokeKind, TextShape, TextureId,
 };
 
+use crate::math::{ceil_exact, floor_exact, round_exact};
 use crate::span;
 use crate::target::{PixelRect, clip_rect_to_pixels};
 use crate::texture::TextureStore;
@@ -130,22 +131,37 @@ impl FrameKey {
     }
 }
 
+#[derive(Clone, Copy)]
+struct OpenRect {
+    tx0: usize,
+    tx1: usize,
+    ty0: usize,
+    ty1: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct DamageTracker {
     last_key: Option<FrameKey>,
     tile_hashes: Vec<u64>,
     curr_hashes: Vec<u64>,
-    dirty_flags: Vec<bool>,
+    /// Bitset of dirty tiles (bit `i` in word `i / 64`), reused across frames.
+    dirty_bits: Vec<u64>,
     // Keep the previous frame's Arc<Galley> alive until after the next frame's
     // tile hashes are computed so `Arc::as_ptr` addresses cannot suffer ABA
     // allocator reuse between consecutive frames. (`Mesh`es are hashed by
     // content instead, because callers rebuild identical `Arc<Mesh>` charts.)
     prev_galleys: Vec<Arc<Galley>>,
+    curr_galleys: Vec<Arc<Galley>>,
     frame_nonce: u64,
     /// The tiles each of the last presented frames changed, newest first, at most
-    /// `MAX_BUFFER_AGE - 1` of them. A buffer of age `n` holds the frame `n` presents
-    /// ago, so it lacks exactly the changes of the `n - 1` frames since plus this one.
-    history: std::collections::VecDeque<Vec<bool>>,
+    /// `MAX_BUFFER_AGE - 1` of them, bit-packed like `dirty_bits`.
+    history: std::collections::VecDeque<Vec<u64>>,
+    /// Recycled bitset buffers for `history` so steady-state frames allocate nothing.
+    history_pool: Vec<Vec<u64>>,
+    /// Reusable scratch buffers for `merge_dirty_tiles`.
+    merge_open: Vec<OpenRect>,
+    merge_next: Vec<OpenRect>,
+    merge_finished: Vec<OpenRect>,
 }
 
 impl DamageTracker {
@@ -172,7 +188,8 @@ impl DamageTracker {
             self.last_key = Some(key);
             self.tile_hashes.clear();
             self.prev_galleys.clear();
-            self.history.clear();
+            self.curr_galleys.clear();
+            self.clear_history();
             return DamageStats::default();
         }
 
@@ -181,21 +198,20 @@ impl DamageTracker {
 
         self.curr_hashes.clear();
         self.curr_hashes.resize(total_tiles, TILE_SEED);
-
-        let mut curr_galleys = Vec::new();
+        self.curr_galleys.clear();
 
         for clipped in flat_shapes {
-            let sbounds = shape_pixel_bounds(clipped, ctx, bounds);
+            let (sbounds, hash) =
+                shape_bounds_and_hash(clipped, ctx, bounds, textures, frame_nonce);
             out_shape_bounds.push(sbounds);
             if sbounds.is_empty() {
                 continue;
             }
 
             if let Shape::Text(t) = &clipped.shape {
-                curr_galleys.push(Arc::clone(&t.galley));
+                self.curr_galleys.push(Arc::clone(&t.galley));
             }
 
-            let hash = hash_clipped_shape(clipped, sbounds, textures, frame_nonce);
             let tx0 = (sbounds.min_x.max(0) as u32 / TILE_SIZE) as usize;
             let ty0 = (sbounds.min_y.max(0) as u32 / TILE_SIZE) as usize;
             let tx1 = ((sbounds.max_x.max(0) as u32).div_ceil(TILE_SIZE) as usize).min(tiles_x);
@@ -211,7 +227,7 @@ impl DamageTracker {
         let geometry_changed = self.last_key != Some(key) || self.tile_hashes.len() != total_tiles;
         if geometry_changed {
             // Recorded changes are per tile of the old grid: none of them carries over.
-            self.history.clear();
+            self.clear_history();
         }
         // An older buffer is incremental only while every frame it lacks is on record.
         let missing_frames = usize::from(buffer_age.saturating_sub(1));
@@ -221,66 +237,91 @@ impl DamageTracker {
             || buffer_age > MAX_BUFFER_AGE
             || self.history.len() < missing_frames;
 
-        self.dirty_flags.clear();
+        let word_count = total_tiles.div_ceil(64);
+        self.dirty_bits.clear();
+        self.dirty_bits.resize(word_count, 0);
+
         let changed_tiles = if full_invalidate {
-            self.dirty_flags.resize(total_tiles, true);
+            self.dirty_bits.fill(!0u64);
+            let rem = total_tiles % 64;
+            if rem != 0
+                && let Some(last) = self.dirty_bits.last_mut()
+            {
+                *last = (1u64 << rem) - 1;
+            }
             total_tiles
         } else {
             let mut count = 0usize;
-            self.dirty_flags
-                .extend(
-                    self.curr_hashes
-                        .iter()
-                        .zip(&self.tile_hashes)
-                        .map(|(a, b)| {
-                            let dirty = a != b;
-                            if dirty {
-                                count += 1;
-                            }
-                            dirty
-                        }),
-                );
+            for (idx, (a, b)) in self.curr_hashes.iter().zip(&self.tile_hashes).enumerate() {
+                if a != b {
+                    self.dirty_bits[idx >> 6] |= 1u64 << (idx & 63);
+                    count += 1;
+                }
+            }
             count
         };
-        // What this frame changed is what the next frames' buffers will lack; what
-        // this buffer lacks on top of that is what the frames since it changed.
-        let changed = (!full_invalidate && missing_frames > 0).then(|| self.dirty_flags.clone());
+
+        // Recycle a bitset slot for this frame's own delta (before ORing in older frames).
+        let max_history = usize::from(MAX_BUFFER_AGE - 1);
+        let mut entry = if self.history.len() >= max_history {
+            self.history.pop_back().unwrap_or_default()
+        } else {
+            self.history_pool.pop().unwrap_or_default()
+        };
+        entry.clear();
+        entry.extend_from_slice(&self.dirty_bits);
+
         let mut dirty_tiles = changed_tiles;
-        if changed.is_some() {
+        if !full_invalidate && missing_frames > 0 {
             for past in self.history.iter().take(missing_frames) {
-                for (flag, &was) in self.dirty_flags.iter_mut().zip(past) {
-                    if was && !*flag {
-                        *flag = true;
-                        dirty_tiles += 1;
+                for (dst_word, &past_word) in self.dirty_bits.iter_mut().zip(past) {
+                    let newly_dirty = past_word & !*dst_word;
+                    if newly_dirty != 0 {
+                        *dst_word |= newly_dirty;
+                        dirty_tiles += newly_dirty.count_ones() as usize;
                     }
                 }
             }
         }
+
         // One entry per planned frame; a frame the caller does not present takes its
         // entry back (`forget_last_frame`), so the record always counts presents.
-        let entry = changed.unwrap_or_else(|| self.dirty_flags.clone());
         self.history.push_front(entry);
-        self.history.truncate(usize::from(MAX_BUFFER_AGE - 1));
 
         let dirty_rects = if dirty_tiles == 0 {
             Vec::new()
         } else if dirty_tiles == total_tiles {
             vec![bounds]
         } else {
-            coalesce_dirty_rects(
-                merge_dirty_tiles(&self.dirty_flags, tiles_x, tiles_y, key.width, key.height),
-                dirty_tiles,
-            )
+            let raw = merge_dirty_tiles_with_scratch(
+                &self.dirty_bits,
+                tiles_x,
+                tiles_y,
+                key.width,
+                key.height,
+                &mut self.merge_open,
+                &mut self.merge_next,
+                &mut self.merge_finished,
+            );
+            coalesce_dirty_rects(raw, dirty_tiles)
         };
 
         core::mem::swap(&mut self.tile_hashes, &mut self.curr_hashes);
         self.last_key = Some(key);
-        self.prev_galleys = curr_galleys;
+        // Drop previous frame's galleys now (after hashing), keeping both Vec capacities.
+        core::mem::swap(&mut self.prev_galleys, &mut self.curr_galleys);
+        self.curr_galleys.clear();
 
         DamageStats {
             dirty_rects,
             dirty_tiles,
             total_tiles,
+        }
+    }
+
+    fn clear_history(&mut self) {
+        while let Some(buf) = self.history.pop_back() {
+            self.history_pool.push(buf);
         }
     }
 }
@@ -289,42 +330,93 @@ impl DamageTracker {
     /// Drop the record of the last planned frame: it was not presented, so no buffer
     /// aged and none lacks its changes.
     pub(crate) fn forget_last_frame(&mut self) {
-        self.history.pop_front();
+        if let Some(buf) = self.history.pop_front() {
+            self.history_pool.push(buf);
+        }
     }
 }
 
-/// Most separate rectangles a frame repaints before they are painted as one.
-const MAX_DIRTY_RECTS: usize = 6;
+/// Maximum disjoint rectangles a frame repaints before greedy minimum-waste merging.
+const MAX_DIRTY_RECTS: usize = 12;
 
-/// Trade a fragmented damage set for its bounding box when that is cheaper.
+/// Merge two rectangles `rects[i]` and `rects[j]` (`i < j`) into their bounding box and
+/// absorb any other rectangle that overlaps the union, preserving strict disjointness.
+fn merge_pair_disjoint(rects: &mut Vec<PixelRect>, i: usize, j: usize) {
+    let b = rects.swap_remove(j);
+    let a = rects.swap_remove(i);
+    let mut merged = a.union(b);
+    loop {
+        let mut absorbed = false;
+        let mut k = 0;
+        while k < rects.len() {
+            if rects[k].intersect(merged).is_empty() {
+                k += 1;
+            } else {
+                merged = merged.union(rects.swap_remove(k));
+                absorbed = true;
+            }
+        }
+        if !absorbed {
+            break;
+        }
+    }
+    rects.push(merged);
+}
+
+/// Coalesce fragmented tile runs into a compact set of strictly disjoint pixel rectangles.
 ///
-/// The painter walks every shape once per dirty rectangle -- an intersection test per
-/// shape, and the clipped part of each one rasterized again per rectangle it touches --
-/// so a scattered set costs per *rectangle*, not per pixel. A scrolled table changes
-/// most of its tiles but not all of them (a blank column, an unchanged header cell),
-/// and with a swapchain the union of two frames' changes is more ragged still: the
-/// merge then yields dozens of strips, and painting them cost more than repainting the
-/// whole window. Repainting clean pixels inside the box produces the same pixels, so
-/// the box is always correct; it is chosen when the strips are many, or cover at least
-/// half of it anyway.
-fn coalesce_dirty_rects(rects: Vec<PixelRect>, dirty_tiles: usize) -> Vec<PixelRect> {
+/// Unlike an all-or-nothing bounding-box fallback, greedy minimum-waste merging keeps
+/// widely separated dirty islands (such as a sidebar card and the right edge of a chart)
+/// separate while collapsing tightly clustered strips into a few boxes. It still collapses
+/// to the overall bounding box once the dirty (or merged) area covers at least 75% of it.
+fn coalesce_dirty_rects(mut rects: Vec<PixelRect>, dirty_tiles: usize) -> Vec<PixelRect> {
     if rects.len() <= 1 {
         return rects;
     }
-    let bbox = rects.iter().skip(1).fold(rects[0], |acc, r| PixelRect {
-        min_x: acc.min_x.min(r.min_x),
-        min_y: acc.min_y.min(r.min_y),
-        max_x: acc.max_x.max(r.max_x),
-        max_y: acc.max_y.max(r.max_y),
-    });
+    let bbox = rects.iter().skip(1).fold(rects[0], |acc, &r| acc.union(r));
     let tile_area = i64::from(TILE_SIZE) * i64::from(TILE_SIZE);
     let dirty_area = dirty_tiles as i64 * tile_area;
-    let bbox_area = i64::from(bbox.width()) * i64::from(bbox.height());
-    if rects.len() > MAX_DIRTY_RECTS || dirty_area * 4 >= bbox_area * 3 {
+    let bbox_area = bbox.area();
+    if dirty_area * 4 >= bbox_area * 3 {
+        return vec![bbox];
+    }
+
+    // First fold any zero-waste (or <=1-tile-waste) nearby pairs, then keep folding the
+    // minimum-waste pair while above `MAX_DIRTY_RECTS`. Every merge absorbs overlaps so
+    // the output stays strictly pairwise disjoint.
+    while rects.len() > 1 {
+        let mut best: Option<(usize, usize, i64)> = None;
+        for i in 0..rects.len() {
+            let a = rects[i];
+            let area_a = a.area();
+            for (j, &b) in rects.iter().enumerate().skip(i + 1) {
+                let waste = a.union(b).area() - area_a - b.area();
+                if best.is_none_or(|(_, _, best_w)| waste < best_w) {
+                    best = Some((i, j, waste));
+                }
+            }
+        }
+        let Some((i, j, waste)) = best else {
+            break;
+        };
+        if rects.len() > MAX_DIRTY_RECTS || waste <= tile_area {
+            merge_pair_disjoint(&mut rects, i, j);
+        } else {
+            break;
+        }
+    }
+
+    let covered_area: i64 = rects.iter().map(|r| r.area()).sum();
+    if covered_area * 4 >= bbox_area * 3 {
         vec![bbox]
     } else {
         rects
     }
+}
+
+#[inline(always)]
+fn bit_is_set(bits: &[u64], idx: usize) -> bool {
+    (bits[idx >> 6] & (1u64 << (idx & 63))) != 0
 }
 
 /// Merge dirty tiles into strictly disjoint pixel rectangles.
@@ -332,36 +424,32 @@ fn coalesce_dirty_rects(rects: Vec<PixelRect>, dirty_tiles: usize) -> Vec<PixelR
 /// Row runs `[tx0, tx1)` of contiguous dirty tiles are merged vertically across
 /// consecutive tile rows whenever the `[tx0, tx1)` span matches, so every dirty
 /// tile belongs to exactly one output rectangle.
-fn merge_dirty_tiles(
-    dirty: &[bool],
+#[expect(clippy::too_many_arguments)]
+fn merge_dirty_tiles_with_scratch(
+    dirty_bits: &[u64],
     tiles_x: usize,
     tiles_y: usize,
     width: u32,
     height: u32,
+    open: &mut Vec<OpenRect>,
+    next_open: &mut Vec<OpenRect>,
+    finished: &mut Vec<OpenRect>,
 ) -> Vec<PixelRect> {
-    #[derive(Clone, Copy)]
-    struct OpenRect {
-        tx0: usize,
-        tx1: usize,
-        ty0: usize,
-        ty1: usize,
-    }
-
-    let mut open: Vec<OpenRect> = Vec::new();
-    let mut next_open: Vec<OpenRect> = Vec::new();
-    let mut finished: Vec<OpenRect> = Vec::new();
+    open.clear();
+    next_open.clear();
+    finished.clear();
 
     for ty in 0..tiles_y {
-        let row = &dirty[ty * tiles_x..(ty + 1) * tiles_x];
+        let row_base = ty * tiles_x;
         next_open.clear();
         let mut tx = 0usize;
         while tx < tiles_x {
-            if !row[tx] {
+            if !bit_is_set(dirty_bits, row_base + tx) {
                 tx += 1;
                 continue;
             }
             let tx0 = tx;
-            while tx < tiles_x && row[tx] {
+            while tx < tiles_x && bit_is_set(dirty_bits, row_base + tx) {
                 tx += 1;
             }
             let tx1 = tx;
@@ -378,13 +466,13 @@ fn merge_dirty_tiles(
                 });
             }
         }
-        finished.append(&mut open);
-        core::mem::swap(&mut open, &mut next_open);
+        finished.append(open);
+        core::mem::swap(open, next_open);
     }
-    finished.append(&mut open);
+    finished.append(open);
 
     finished
-        .into_iter()
+        .iter()
         .map(|r| PixelRect {
             min_x: (r.tx0 as i32) * (TILE_SIZE as i32),
             min_y: (r.ty0 as i32) * (TILE_SIZE as i32),
@@ -427,10 +515,10 @@ fn shape_pixel_bounds(
         // pixels is far outside any real target and far inside `i32`, and the
         // intersect with the clip below is what decides the actual edges.
         const PX_LIMIT: f32 = 1.0e7;
-        let min_x = (rect.min.x * ppp).clamp(-PX_LIMIT, PX_LIMIT).floor() as i32 - margin_px;
-        let min_y = (rect.min.y * ppp).clamp(-PX_LIMIT, PX_LIMIT).floor() as i32 - margin_px;
-        let max_x = (rect.max.x * ppp).clamp(-PX_LIMIT, PX_LIMIT).ceil() as i32 + margin_px;
-        let max_y = (rect.max.y * ppp).clamp(-PX_LIMIT, PX_LIMIT).ceil() as i32 + margin_px;
+        let min_x = floor_exact((rect.min.x * ppp).clamp(-PX_LIMIT, PX_LIMIT)) as i32 - margin_px;
+        let min_y = floor_exact((rect.min.y * ppp).clamp(-PX_LIMIT, PX_LIMIT)) as i32 - margin_px;
+        let max_x = ceil_exact((rect.max.x * ppp).clamp(-PX_LIMIT, PX_LIMIT)) as i32 + margin_px;
+        let max_y = ceil_exact((rect.max.y * ppp).clamp(-PX_LIMIT, PX_LIMIT)) as i32 + margin_px;
         PixelRect {
             min_x,
             min_y,
@@ -473,7 +561,10 @@ fn shape_pixel_bounds(
                 return PixelRect::NOTHING;
             }
             let galley_pos = if ctx.options.round_text_to_pixels {
-                t.pos.round_to_pixels(ppp)
+                Pos2::new(
+                    round_exact(t.pos.x * ppp) / ppp,
+                    round_exact(t.pos.y * ppp) / ppp,
+                )
             } else {
                 t.pos
             };
@@ -633,6 +724,85 @@ impl Hasher64 {
         }
         self.write_u64(textures.generation(id));
     }
+}
+
+/// Compute pixel bounds and content hash for one shape, avoiding a double vertex scan
+/// for `Shape::Mesh` (charts).
+fn shape_bounds_and_hash(
+    clipped: &ClippedShape,
+    ctx: &ShapeContext,
+    target_bounds: PixelRect,
+    textures: &TextureStore,
+    frame_nonce: u64,
+) -> (PixelRect, u64) {
+    if let Shape::Mesh(mesh) = &clipped.shape {
+        if mesh.indices.is_empty() {
+            return (PixelRect::NOTHING, 0);
+        }
+        let ppp = ctx.pixels_per_point;
+        let clip = clip_rect_to_pixels(clipped.clip_rect, ppp, target_bounds);
+        let transform = clipped.transform_after_tessellation;
+        if clip.is_empty() || !ppp.is_finite() || ppp <= 0.0 || !transform.is_valid() {
+            return (PixelRect::NOTHING, 0);
+        }
+        let mut rect = Rect::NOTHING;
+        let mut content_h = Hasher64::new();
+        content_h.write_u8(4);
+        content_h.write_texture_id(mesh.texture_id, textures);
+        content_h.write_u64(mesh.indices.len() as u64);
+        for &idx in &mesh.indices {
+            content_h.write_u32(idx);
+        }
+        content_h.write_u64(mesh.vertices.len() as u64);
+        for v in &mesh.vertices {
+            rect.extend_with(v.pos);
+            content_h.write_pos2(v.pos);
+            content_h.write_pos2(v.uv);
+            content_h.write_color(v.color);
+        }
+        let rect = if transform == TSTransform::IDENTITY {
+            rect
+        } else {
+            transform * rect
+        };
+        let sbounds = if !rect.is_positive() && (rect.width() < 0.0 || rect.height() < 0.0) {
+            PixelRect::NOTHING
+        } else if !rect.min.x.is_finite()
+            || !rect.min.y.is_finite()
+            || !rect.max.x.is_finite()
+            || !rect.max.y.is_finite()
+        {
+            clip
+        } else {
+            const PX_LIMIT: f32 = 1.0e7;
+            PixelRect {
+                min_x: floor_exact((rect.min.x * ppp).clamp(-PX_LIMIT, PX_LIMIT)) as i32 - 2,
+                min_y: floor_exact((rect.min.y * ppp).clamp(-PX_LIMIT, PX_LIMIT)) as i32 - 2,
+                max_x: ceil_exact((rect.max.x * ppp).clamp(-PX_LIMIT, PX_LIMIT)) as i32 + 2,
+                max_y: ceil_exact((rect.max.y * ppp).clamp(-PX_LIMIT, PX_LIMIT)) as i32 + 2,
+            }
+            .intersect(clip)
+        };
+        if sbounds.is_empty() {
+            return (PixelRect::NOTHING, 0);
+        }
+        let mut h = Hasher64::new();
+        h.write_u32(sbounds.min_x as u32);
+        h.write_u32(sbounds.min_y as u32);
+        h.write_u32(sbounds.max_x as u32);
+        h.write_u32(sbounds.max_y as u32);
+        h.write_f32(transform.scaling);
+        h.write_pos2(transform.translation.to_pos2());
+        h.write_u64(content_h.0);
+        return (sbounds, h.0);
+    }
+
+    let sbounds = shape_pixel_bounds(clipped, ctx, target_bounds);
+    if sbounds.is_empty() {
+        return (PixelRect::NOTHING, 0);
+    }
+    let hash = hash_clipped_shape(clipped, sbounds, textures, frame_nonce);
+    (sbounds, hash)
 }
 
 #[inline]
@@ -1274,12 +1444,22 @@ mod tests {
     #[test]
     fn merge_dirty_tiles_produces_disjoint_rects_covering_exact_tiles() {
         // 4x3 grid of tiles (256x192)
-        let dirty = vec![
+        let dirty = [
             true, true, false, false, // row 0: [0..2)
             true, true, false, true, // row 1: [0..2) (merges with row 0!) + [3..4)
             false, false, false, true, // row 2: [3..4) (merges with row 1!)
         ];
-        let rects = merge_dirty_tiles(&dirty, 4, 3, W, H);
+        let mut bits = vec![0u64; 1];
+        for (i, &flag) in dirty.iter().enumerate() {
+            if flag {
+                bits[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+        let mut open = Vec::new();
+        let mut next = Vec::new();
+        let mut finished = Vec::new();
+        let rects =
+            merge_dirty_tiles_with_scratch(&bits, 4, 3, W, H, &mut open, &mut next, &mut finished);
         assert_eq!(rects.len(), 2);
         // Verify disjointness and exact pixel coverage.
         for ty in 0..3 {
@@ -1294,5 +1474,48 @@ mod tests {
                 assert_eq!(hits, want, "tile ({tx}, {ty}) coverage mismatch");
             }
         }
+    }
+
+    #[test]
+    fn coalesce_keeps_far_apart_islands_separate_and_disjoint() {
+        // Simulates a Performance-tab tick: 8 small card strips on the left plus a
+        // thin chart-update strip on the far right of a 2240x1680 target.
+        let mut rects = Vec::new();
+        for i in 0..8 {
+            let y0 = i * 192;
+            rects.push(PixelRect {
+                min_x: 0,
+                min_y: y0,
+                max_x: 256,
+                max_y: y0 + 64,
+            });
+        }
+        rects.push(PixelRect {
+            min_x: 2112,
+            min_y: 128,
+            max_x: 2240,
+            max_y: 1024,
+        });
+        let dirty_tiles = 8 * 4 + 2 * 14;
+        let out = coalesce_dirty_rects(rects.clone(), dirty_tiles);
+
+        // Must stay strictly pairwise disjoint and cover every original rect.
+        for (i, a) in out.iter().enumerate() {
+            for b in &out[i + 1..] {
+                assert!(a.intersect(*b).is_empty(), "{a:?} overlaps {b:?}");
+            }
+        }
+        for orig in &rects {
+            let covered = out.iter().any(|r| r.intersect(*orig) == *orig);
+            assert!(covered, "original rect {orig:?} not covered by {out:?}");
+        }
+        // Must NOT collapse into one full-width bounding box!
+        let total_area: i64 = out.iter().map(|r| r.area()).sum();
+        let bbox = rects.iter().skip(1).fold(rects[0], |a, &b| a.union(b));
+        assert!(
+            total_area * 3 < bbox.area(),
+            "expected separated islands, got area {total_area} vs bbox {}",
+            bbox.area()
+        );
     }
 }

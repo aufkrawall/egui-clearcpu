@@ -33,6 +33,7 @@
 use ecolor::Color32;
 
 use crate::curves::TextCurves;
+use crate::math::{round_exact, round_to_u8};
 use crate::target::{PixelRect, Target};
 use crate::texture::{LcdAtlasSample, Texture};
 
@@ -119,6 +120,24 @@ fn triangle_impl(
     texture: Option<&Texture>,
     curves: Option<&mut TextCurves>,
 ) {
+    let target_clip = clip.intersect(target.bounds());
+    if target_clip.is_empty() {
+        return;
+    }
+
+    // Reject triangles clearly outside the scissor before fixed-point setup and orient2d.
+    let min_fx = v[0].x.min(v[1].x).min(v[2].x);
+    let max_fx = v[0].x.max(v[1].x).max(v[2].x);
+    let min_fy = v[0].y.min(v[1].y).min(v[2].y);
+    let max_fy = v[0].y.max(v[1].y).max(v[2].y);
+    if max_fx < target_clip.min_x as f32 - 1.0
+        || min_fx > target_clip.max_x as f32 + 1.0
+        || max_fy < target_clip.min_y as f32 - 1.0
+        || min_fy > target_clip.max_y as f32 + 1.0
+    {
+        return;
+    }
+
     let mut v = v;
 
     let (mut x0, mut y0) = (to_fixed(v[0].x), to_fixed(v[0].y));
@@ -145,7 +164,7 @@ fn triangle_impl(
         max_x: (x0.max(x1).max(x2) >> SUB_BITS) + 1,
         max_y: (y0.max(y1).max(y2) >> SUB_BITS) + 1,
     };
-    let bounds = clip.intersect(target.bounds()).intersect(bbox);
+    let bounds = target_clip.intersect(bbox);
     if bounds.is_empty() {
         return;
     }
@@ -195,25 +214,14 @@ fn triangle_impl(
             return;
         }
 
-        // Translucent uniform triangle (e.g. chart fills): hoist src and inv_a.
-        let c = color.to_array();
-        let src = [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32];
-        let inv_a = 1.0 - src[3] * (1.0 / 255.0);
+        // Translucent uniform triangle (e.g. chart area fills): share the integer SWAR
+        // span blender instead of float conversions and `round_to_u8` per pixel.
         for y in bounds.min_y..bounds.max_y {
             if let Some((xs, xe)) = row_span(row_w, step_x, bounds)
                 && let Some(row) = target.row_mut(y as u32)
                 && let Some(span) = row.get_mut(xs..xe.min(row.len()))
             {
-                for dst in span {
-                    let d = *dst;
-                    let dr = ((d >> 16) & 0xff) as f32;
-                    let dg = ((d >> 8) & 0xff) as f32;
-                    let db = (d & 0xff) as f32;
-                    let r = round_to_u8(src[0] + dr * inv_a);
-                    let g = round_to_u8(src[1] + dg * inv_a);
-                    let b = round_to_u8(src[2] + db * inv_a);
-                    *dst = (r << 16) | (g << 8) | b;
-                }
+                crate::span::blend_uniform_span(span, color);
             }
             for k in 0..3 {
                 row_w[k] += step_y[k];
@@ -405,50 +413,6 @@ pub(crate) fn blend_over(src: [f32; 4], dst: u32) -> u32 {
     let g = round_to_u8(src[1] + dg * inv_a);
     let b = round_to_u8(src[2] + db * inv_a);
     (r << 16) | (g << 8) | b
-}
-
-/// `x.round().clamp(0.0, 255.0) as u32`, bit for bit, without the libm call.
-///
-/// Baseline x86-64 has no rounding instruction (`roundss` is SSE4.1), so `f32::round`
-/// is a call into libm, and it ran three or four times for every blended pixel and every
-/// bilinear sample: 12-14 % of a scrolling frame's whole CPU time went to `roundf`. For
-/// `0 < x < 255` the truncation is exact and so is `x - i` (Sterbenz: `i <= x < i + 1 <=
-/// 2i`, or `i == 0`), so comparing the fraction against one half reproduces
-/// round-half-away-from-zero exactly; NaN and everything at or below zero map to 0 as
-/// the clamp did.
-#[inline(always)]
-pub(crate) fn round_to_u8(x: f32) -> u32 {
-    if x >= 255.0 {
-        255
-    } else if x > 0.0 {
-        let i = x as u32;
-        i + u32::from(x - i as f32 >= 0.5)
-    } else {
-        0
-    }
-}
-
-/// `x.round()` without the libm call, equal to it for every input but the sign of a zero
-/// (`-0.3` gives `+0.0`, which converts to the same integer).
-///
-/// Below 2^23 the truncation and `x - t` are exact, so the fraction decides
-/// round-half-away-from-zero exactly; larger magnitudes are already integral and NaN
-/// takes the library path. Three of these run per triangle, for its vertices.
-#[inline(always)]
-fn round_exact(x: f32) -> f32 {
-    if x.abs() < 8_388_608.0 {
-        let t = x as i32 as f32;
-        let f = x - t;
-        if f >= 0.5 {
-            t + 1.0
-        } else if f <= -0.5 {
-            t - 1.0
-        } else {
-            t
-        }
-    } else {
-        x.round()
-    }
 }
 
 /// The pixels of one row that lie inside the triangle, as `xs..xe` in target columns,

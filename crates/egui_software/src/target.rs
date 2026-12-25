@@ -186,6 +186,27 @@ impl PixelRect {
     }
 
     #[inline]
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        Self {
+            min_x: self.min_x.min(other.min_x),
+            min_y: self.min_y.min(other.min_y),
+            max_x: self.max_x.max(other.max_x),
+            max_y: self.max_y.max(other.max_y),
+        }
+    }
+
+    #[inline]
+    pub fn area(self) -> i64 {
+        i64::from(self.width()) * i64::from(self.height())
+    }
+
+    #[inline]
     pub fn width(&self) -> i32 {
         (self.max_x - self.min_x).max(0)
     }
@@ -203,10 +224,10 @@ impl PixelRect {
 /// clipped content by a pixel relative to the GPU backends and break the parity tests,
 /// so any change must be made in both places.
 pub fn clip_rect_to_pixels(clip_rect: Rect, pixels_per_point: f32, bounds: PixelRect) -> PixelRect {
-    let min_x = (pixels_per_point * clip_rect.min.x).round() as i32;
-    let min_y = (pixels_per_point * clip_rect.min.y).round() as i32;
-    let max_x = (pixels_per_point * clip_rect.max.x).round() as i32;
-    let max_y = (pixels_per_point * clip_rect.max.y).round() as i32;
+    let min_x = crate::math::round_exact(pixels_per_point * clip_rect.min.x) as i32;
+    let min_y = crate::math::round_exact(pixels_per_point * clip_rect.min.y) as i32;
+    let max_x = crate::math::round_exact(pixels_per_point * clip_rect.max.x) as i32;
+    let max_y = crate::math::round_exact(pixels_per_point * clip_rect.max.y) as i32;
 
     let min_x = min_x.clamp(bounds.min_x, bounds.max_x);
     let min_y = min_y.clamp(bounds.min_y, bounds.max_y);

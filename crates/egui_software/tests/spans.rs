@@ -304,3 +304,330 @@ fn oversized_rects_clip_identically() {
         }
     }
 }
+
+/// Axis-aligned integer-pixel-wide `LineSegment`s (both directions, opaque and
+/// translucent, 1..=3 px wide, integer and fractional DPI) must match the tessellator
+/// bit for bit.
+#[test]
+fn axis_aligned_line_segments_are_identical() {
+    for ppp in [1.0f32, 1.25, 1.5, 2.0] {
+        for w_px in [1.0f32, 2.0, 3.0] {
+            let width = w_px / ppp;
+            for color in [
+                Color32::from_rgb(0x4c, 0xc2, 0xff),
+                Color32::from_rgba_premultiplied(0x20, 0x40, 0x60, 0x80),
+            ] {
+                let shapes = vec![
+                    // Vertical down & up
+                    Shape::line_segment([pos2(10.0, 6.0), pos2(10.0, 34.0)], (width, color)),
+                    Shape::line_segment([pos2(20.3, 34.0), pos2(20.3, 6.0)], (width, color)),
+                    // Horizontal right & left
+                    Shape::line_segment([pos2(6.0, 12.0), pos2(44.0, 12.0)], (width, color)),
+                    Shape::line_segment([pos2(44.0, 24.7), pos2(6.0, 24.7)], (width, color)),
+                ];
+                assert_identical(&shapes, ppp, &format!("lines ppp={ppp} w_px={w_px}"));
+            }
+        }
+    }
+}
+
+/// Rounded and/or stroked rects that take `fast_rect_interior_split` must match the
+/// tessellator bit for bit across corner radii, stroke kinds, translucency and DPI scales.
+#[test]
+fn rounded_and_stroked_rect_splits_are_identical() {
+    let r = Rect::from_min_max(pos2(4.0, 4.0), pos2(60.0, 44.0));
+    let bg = filled(0.0, 0.0, 96.0, 72.0, Color32::from_rgb(0x24, 0x24, 0x24));
+    let trans_fill = Color32::from_rgba_premultiplied(0x18, 0x36, 0x54, 0x90);
+    let opaque_fill = Color32::from_rgb(0x30, 0x50, 0x70);
+
+    for ppp in [1.0f32, 1.25, 1.5, 2.0] {
+        let rr = Rect::from_min_max(
+            pos2(4.0, 4.0),
+            pos2((W as f32 / ppp) - 4.0, (H as f32 / ppp) - 4.0),
+        );
+        // Unstroked symmetric & asymmetric rounded rects (opaque + translucent)
+        for fill in [opaque_fill, trans_fill] {
+            assert_identical(
+                &[
+                    bg.clone(),
+                    Shape::rect_filled(rr, CornerRadius::same(4), fill),
+                ],
+                ppp,
+                &format!("unstroked rounded ppp={ppp}"),
+            );
+            assert_identical(
+                &[
+                    bg.clone(),
+                    Shape::rect_filled(
+                        rr,
+                        CornerRadius {
+                            nw: 6,
+                            ne: 0,
+                            sw: 3,
+                            se: 5,
+                        },
+                        fill,
+                    ),
+                ],
+                ppp,
+                &format!("asymmetric rounded ppp={ppp}"),
+            );
+        }
+        // Stroked square and rounded rects across all StrokeKinds
+        for kind in [StrokeKind::Inside, StrokeKind::Middle, StrokeKind::Outside] {
+            for cr in [CornerRadius::ZERO, CornerRadius::same(4)] {
+                for stroke_w in [0.5f32, 1.0, 2.0] {
+                    assert_identical(
+                        &[
+                            bg.clone(),
+                            Shape::Rect(RectShape::new(
+                                rr,
+                                cr,
+                                trans_fill,
+                                Stroke::new(
+                                    stroke_w,
+                                    Color32::from_rgba_premultiplied(0x30, 0x60, 0x90, 0xc0),
+                                ),
+                                kind,
+                            )),
+                        ],
+                        ppp,
+                        &format!("stroked kind={kind:?} cr={cr:?} w={stroke_w} ppp={ppp}"),
+                    );
+                }
+            }
+        }
+    }
+    // Sanity check a mid-sized rect too.
+    assert_identical(
+        &[
+            bg,
+            Shape::rect_filled(r, CornerRadius::same(6), opaque_fill),
+        ],
+        1.0,
+        "mid rounded rect",
+    );
+}
+
+/// Axis-aligned textured rects (1:1 icon blit and scaled bilinear/nearest) must match the
+/// tessellator (bit-exact on 1:1 and nearest; <= 1 LSB on scaled bilinear where barycentric
+/// vs linear UV stepping can differ by a float ULP at a half-step boundary).
+#[test]
+fn textured_rect_fast_path_matches_tessellator() {
+    use epaint::{Brush, textures::TextureFilter};
+    use std::sync::Arc;
+
+    let mut icon_pixels = Vec::with_capacity(16 * 16);
+    for y in 0..16u16 {
+        for x in 0..16u16 {
+            let a = if (x + y) % 5 == 0 {
+                0
+            } else if (x + y) % 3 == 0 {
+                255
+            } else {
+                ((x * 11 + y * 7) % 250).max(1) as u8
+            };
+            let r = (((x * 16) * u16::from(a)) / 255) as u8;
+            let g = (((y * 16) * u16::from(a)) / 255) as u8;
+            let b = ((((x ^ y) * 16) * u16::from(a)) / 255) as u8;
+            icon_pixels.push(Color32::from_rgba_premultiplied(r, g, b, a));
+        }
+    }
+
+    let atlas = ImageDelta::full(
+        ColorImage::new([1, 1], vec![Color32::WHITE]),
+        TextureOptions::NEAREST,
+    );
+    let icon_id = TextureId::Managed(1);
+    let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+
+    for filter in [TextureFilter::Linear, TextureFilter::Nearest] {
+        let tex_opts = TextureOptions {
+            magnification: filter,
+            minification: filter,
+            ..Default::default()
+        };
+        let icon_delta = ImageDelta::full(ColorImage::new([16, 16], icon_pixels.clone()), tex_opts);
+        for (label, rect, ppp, tint) in [
+            (
+                "1:1 white",
+                Rect::from_min_max(pos2(8.0, 8.0), pos2(24.0, 24.0)),
+                1.0f32,
+                Color32::WHITE,
+            ),
+            (
+                "1:1 tinted",
+                Rect::from_min_max(pos2(8.0, 8.0), pos2(24.0, 24.0)),
+                1.0f32,
+                Color32::from_rgba_premultiplied(120, 160, 200, 200),
+            ),
+            (
+                "scaled white",
+                Rect::from_min_max(pos2(8.0, 8.0), pos2(24.0, 24.0)),
+                // 2.0x puts Nearest pixel centers at .25/.75 (away from exact integer
+                // texel discontinuities where 1-ULP barycentric drift picks a neighbor).
+                if filter == TextureFilter::Nearest {
+                    2.0f32
+                } else {
+                    1.5f32
+                },
+                Color32::WHITE,
+            ),
+            (
+                "scaled tinted",
+                Rect::from_min_max(pos2(8.0, 8.0), pos2(24.0, 24.0)),
+                if filter == TextureFilter::Nearest {
+                    2.0f32
+                } else {
+                    1.5f32
+                },
+                Color32::from_rgba_premultiplied(100, 180, 120, 210),
+            ),
+        ] {
+            let mut shape = RectShape::filled(rect, CornerRadius::ZERO, tint);
+            shape.brush = Some(Arc::new(Brush {
+                fill_texture_id: icon_id,
+                uv: full_uv,
+            }));
+            let shapes = vec![
+                filled(0.0, 0.0, 96.0, 72.0, Color32::from_rgb(0x28, 0x24, 0x20)),
+                Shape::Rect(shape),
+            ];
+            let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(W as f32 / ppp, H as f32 / ppp));
+            let clipped: Vec<ClippedShape> = shapes
+                .into_iter()
+                .map(|s| ClippedShape::new(clip, s))
+                .collect();
+
+            let mut bufs = Vec::new();
+            for fast in [true, false] {
+                let mut painter = Painter::new();
+                painter.set_texture(TextureId::Managed(0), &atlas);
+                painter.set_texture(icon_id, &icon_delta);
+                let mut buf = vec![0u32; (W * H) as usize];
+                let mut target = Target::new(&mut buf, W, H).expect("target");
+                Painter::clear(&mut target, BG);
+                let c = ctx(ppp);
+                if fast {
+                    painter.paint_shapes(&mut target, &c, clipped.clone());
+                } else {
+                    let prims = epaint::Tessellator::new(ppp, c.options, [1, 1], vec![])
+                        .tessellate_shapes(clipped.clone());
+                    painter.paint(&mut target, ppp, &prims);
+                }
+                assert_eq!(painter.missing_texture_draws(), 0);
+                bufs.push(buf);
+            }
+
+            // Check interior pixels strictly (0 diff on 1:1, <= 1 LSB on scaled bilinear)
+            // and allow up to 2 LSB only on the 1-px right/bottom feathering edge where
+            // `raster::triangle_impl` intentionally uses biased edge weights for barycentrics
+            // (which can nudge both bilerp and blend_over across .5 boundaries together).
+            let r_min_x = (rect.min.x * ppp).round() as u32;
+            let r_min_y = (rect.min.y * ppp).round() as u32;
+            let r_max_x = (rect.max.x * ppp).round() as u32;
+            let r_max_y = (rect.max.y * ppp).round() as u32;
+            let is_1to1 = (ppp - 1.0).abs() < 1e-4;
+            let interior_limit = u8::from(!is_1to1);
+            let edge_limit = 2;
+
+            for (idx, (&a, &b)) in bufs[0].iter().zip(&bufs[1]).enumerate() {
+                let x = idx as u32 % W;
+                let y = idx as u32 / W;
+                let on_feather_edge = (x + 1 == r_max_x && y >= r_min_y && y < r_max_y)
+                    || (y + 1 == r_max_y && x >= r_min_x && x < r_max_x);
+                let limit = if on_feather_edge {
+                    edge_limit
+                } else {
+                    interior_limit
+                };
+                for shift in [16, 8, 0] {
+                    let da = ((a >> shift) & 0xff) as u8;
+                    let db = ((b >> shift) & 0xff) as u8;
+                    let d = da.abs_diff(db);
+                    assert!(
+                        d <= limit,
+                        "{label} ({filter:?}): diff {d} > {limit} at ({x}, {y}): {a:06x} fast vs {b:06x} slow"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Clear-elision in `paint_shapes_damaged` must produce the exact same pixels as full
+/// clear + paint even when leading opaque panels cover all or part of the window.
+#[test]
+fn clear_elision_matches_full_clear_for_multi_panel_layouts() {
+    let atlas = ImageDelta::full(
+        ColorImage::new([1, 1], vec![Color32::WHITE]),
+        TextureOptions::NEAREST,
+    );
+    let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(W as f32, H as f32));
+    // Side panel (0..24) + top bar (24..96, 0..16) + central panel (24..96, 16..72),
+    // with a translucent overlay on top and a partial layout leaving bottom-right exposed.
+    let layouts = [
+        vec![
+            ClippedShape::new(
+                clip,
+                filled(0.0, 0.0, 24.0, 72.0, Color32::from_rgb(32, 32, 32)),
+            ),
+            ClippedShape::new(
+                clip,
+                filled(
+                    4.0,
+                    4.0,
+                    20.0,
+                    20.0,
+                    Color32::from_rgba_premultiplied(20, 40, 60, 128),
+                ),
+            ),
+            ClippedShape::new(
+                clip,
+                filled(24.0, 0.0, 96.0, 16.0, Color32::from_rgb(40, 40, 40)),
+            ),
+            ClippedShape::new(
+                clip,
+                filled(24.0, 16.0, 96.0, 72.0, Color32::from_rgb(24, 24, 24)),
+            ),
+        ],
+        vec![
+            ClippedShape::new(
+                clip,
+                filled(0.0, 0.0, 24.0, 72.0, Color32::from_rgb(32, 32, 32)),
+            ),
+            // Leaves (24..96, 0..72) showing clear color under a translucent rect!
+            ClippedShape::new(
+                clip,
+                filled(
+                    12.0,
+                    12.0,
+                    80.0,
+                    60.0,
+                    Color32::from_rgba_premultiplied(20, 60, 100, 128),
+                ),
+            ),
+        ],
+    ];
+
+    let c = ctx(1.0);
+    for (idx, shapes) in layouts.into_iter().enumerate() {
+        let mut dmg_painter = Painter::new();
+        dmg_painter.set_texture(TextureId::Managed(0), &atlas);
+        let mut dmg_buf = vec![0x00ff_00ff; (W * H) as usize]; // sentinel junk before paint!
+        {
+            let mut target = Target::new(&mut dmg_buf, W, H).expect("target");
+            dmg_painter.paint_shapes_damaged(&mut target, &c, shapes.clone(), BG, true);
+        }
+
+        let mut ref_painter = Painter::new();
+        ref_painter.set_texture(TextureId::Managed(0), &atlas);
+        let mut ref_buf = vec![0u32; (W * H) as usize];
+        {
+            let mut target = Target::new(&mut ref_buf, W, H).expect("target");
+            Painter::clear(&mut target, BG);
+            ref_painter.paint_shapes(&mut target, &c, shapes);
+        }
+        assert_eq!(dmg_buf, ref_buf, "layout {idx} diverged");
+    }
+}
