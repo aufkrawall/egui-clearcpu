@@ -767,6 +767,14 @@ impl ContextImpl {
 
 // ----------------------------------------------------------------------------
 
+/// CLEARCPU (#25): lock-free mirrors of `ContextImpl::is_accesskit_enabled` so hot-path
+/// AccessKit checks do not acquire the `Context` lock while AccessKit is off.
+struct ContextShared {
+    inner: RwLock<ContextImpl>,
+    accesskit_enabled: core::sync::atomic::AtomicBool,
+    accesskit_ever_enabled: core::sync::atomic::AtomicBool,
+}
+
 /// Your handle to egui.
 ///
 /// This is the first thing you need when working with egui.
@@ -818,7 +826,7 @@ impl ContextImpl {
 /// }
 /// ```
 #[derive(Clone)]
-pub struct Context(Arc<RwLock<ContextImpl>>);
+pub struct Context(Arc<ContextShared>);
 
 impl core::fmt::Debug for Context {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -839,7 +847,11 @@ impl Default for Context {
             viewports: core::iter::once((ViewportId::ROOT, ViewportState::default())).collect(),
             ..Default::default()
         };
-        let ctx = Self(Arc::new(RwLock::new(ctx_impl)));
+        let ctx = Self(Arc::new(ContextShared {
+            inner: RwLock::new(ctx_impl),
+            accesskit_enabled: core::sync::atomic::AtomicBool::new(false),
+            accesskit_ever_enabled: core::sync::atomic::AtomicBool::new(false),
+        }));
 
         ctx.add_plugin(plugin::CallbackPlugin::default());
 
@@ -953,12 +965,12 @@ impl Context {
 
     /// Do read-only (shared access) transaction on Context
     fn read<R>(&self, reader: impl FnOnce(&ContextImpl) -> R) -> R {
-        reader(&self.0.read())
+        reader(&self.0.inner.read())
     }
 
     /// Do read-write (exclusive access) transaction on Context
     fn write<R>(&self, writer: impl FnOnce(&mut ContextImpl) -> R) -> R {
-        writer(&mut self.0.write())
+        writer(&mut self.0.inner.write())
     }
 
     /// Run the ui code for one frame.
@@ -4283,6 +4295,14 @@ impl Context {
         id: Id,
         writer: impl FnOnce(&mut accesskit::Node) -> R,
     ) -> Option<R> {
+        // CLEARCPU (#25): skip acquiring the write lock when AccessKit has never been enabled.
+        if !self
+            .0
+            .accesskit_ever_enabled
+            .load(core::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
         self.write(|ctx| ctx.accesskit_node_builder(id).map(writer))
     }
 
@@ -4291,6 +4311,14 @@ impl Context {
     /// Only widgets that report [`WidgetInfo`](crate::WidgetInfo) do; a plain
     /// [`Ui::allocate_rect`](crate::Ui::allocate_rect) does not.
     pub fn has_accesskit_node(&self, id: Id) -> bool {
+        // CLEARCPU (#25): skip acquiring the write lock when AccessKit has never been enabled.
+        if !self
+            .0
+            .accesskit_ever_enabled
+            .load(core::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
         self.write(|ctx| {
             ctx.viewport()
                 .this_pass
@@ -4303,6 +4331,14 @@ impl Context {
     /// Attach a custom-painted accessible node to its semantic parent.
     /// Register the relationship before creating the child node.
     pub fn register_accesskit_parent(&self, id: Id, parent_id: Id) {
+        // CLEARCPU (#25): skip acquiring the write lock when AccessKit has never been enabled.
+        if !self
+            .0
+            .accesskit_ever_enabled
+            .load(core::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
         self.write(|ctx| {
             if let Some(state) = ctx.viewport().this_pass.accesskit_state.as_mut() {
                 let old = state.parent_map.insert(id, parent_id);
@@ -4332,17 +4368,28 @@ impl Context {
     /// Enable generation of AccessKit tree updates in all future frames.
     pub fn enable_accesskit(&self) {
         self.write(|ctx| ctx.is_accesskit_enabled = true);
+        self.0
+            .accesskit_ever_enabled
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+        self.0
+            .accesskit_enabled
+            .store(true, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// Disable generation of AccessKit tree updates in all future frames.
     pub fn disable_accesskit(&self) {
         self.write(|ctx| ctx.is_accesskit_enabled = false);
+        self.0
+            .accesskit_enabled
+            .store(false, core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// CLEARCPU: whether AccessKit tree generation is currently enabled.
+    /// CLEARCPU (#25): whether AccessKit tree generation is currently enabled.
     #[must_use]
     pub fn is_accesskit_enabled(&self) -> bool {
-        self.read(|ctx| ctx.is_accesskit_enabled)
+        self.0
+            .accesskit_enabled
+            .load(core::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -5562,5 +5609,34 @@ mod test {
         let content_rect = content_rect_after_pass(&ctx, crate::vec2(123.0, 45.0));
 
         assert_eq!(content_rect.size(), crate::vec2(800.0, 600.0));
+    }
+
+    #[test]
+    fn test_accesskit_enabled_atomic_mirror() {
+        let ctx = Context::default();
+        ctx.set_fonts(FontDefinitions::empty());
+        let id = crate::Id::unique("row");
+        assert!(!ctx.is_accesskit_enabled(), "disabled by default");
+        assert!(
+            ctx.accesskit_node_builder(id, |_| ()).is_none(),
+            "disabled fast path returns None"
+        );
+        assert!(!ctx.has_accesskit_node(id));
+
+        ctx.enable_accesskit();
+        assert!(ctx.is_accesskit_enabled(), "enabled mirror updated");
+        let output = ctx.run_ui(Default::default(), |ui| {
+            let mut ran = false;
+            ui.ctx().accesskit_node_builder(id, |node| {
+                node.set_label("hello");
+                ran = true;
+            });
+            assert!(ran, "builder runs once accesskit is enabled");
+            assert!(ui.ctx().has_accesskit_node(id));
+        });
+        output.drop_without_applying_deltas();
+
+        ctx.disable_accesskit();
+        assert!(!ctx.is_accesskit_enabled(), "disabled mirror updated");
     }
 }

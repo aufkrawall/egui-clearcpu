@@ -1,5 +1,26 @@
 # Recent Log
 
+## 2026-12-25 - CPU renderer fast paths, damage coalescing, text/epaint/wgpu overhead
+
+- `egui_software`: replaced the all-or-nothing `rects.len() > 6` damage-rect cliff with greedy
+  min-waste pairwise merging (with overlap absorption for strict disjointness, `MAX_DIRTY_RECTS = 12`);
+  bit-packed tile dirty flags and recycled `history` buffers; added leading-opaque clear elision;
+  added fast paths for axis-aligned integer-width `LineSegment`s, axis-aligned non-atlas textured
+  rects (1:1 + scanline-hoisted), and rounded/stroked rect interior splits (disjoint interior
+  `span::fill` + tiny corner/border clips); removed remaining libm `round`/`floor`/`ceil` calls via
+  `math.rs`; cached `Tessellator` and scratch vecs on `Painter`; added 4-pixel SWAR integer span
+  blending (fixing `(v + 127)` vs `(v + 128)` rounding in `div_255`) shared with translucent uniform
+  triangles; hoisted curve lookups per color run and specialized opaque/achromatic LCD & integer
+  grayscale text blitting.
+- `epaint` + `egui`: zero-`Vec<LayoutSection>` `GalleyCache::layout_simple` hit path; per-thread
+  `RasterScratch` reusing `vello_cpu::RenderContext`/`Pixmap`/`Resources`/`BezPath` and direct
+  stride-4 RGBA alpha LCD filtering (`filter_rgba_alpha_row`); atomic fast-path on `Context` for
+  AccessKit checks when AccessKit is disabled.
+- `egui-wgpu`: moved `egui.wgsl` `create_shader_module` inside `side_by_side` (now 2-way) and made
+  `clear.wgsl` pipeline compilation lazy on first `Primitive::Clear`.
+- Left out: multithreaded band rasterization in `egui_software` (more total CPU energy and sync
+  complexity than single-threaded software paint warrants once fast paths land).
+
 ## 2026-12-24 - text matches DirectWrite (0.38.1-clearcpu.5)
 
 - The old blend was fitted by eye, and the GPU needed an announced background for it. Microsoft has

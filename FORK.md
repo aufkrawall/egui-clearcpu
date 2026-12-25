@@ -384,7 +384,7 @@ software and policy tests.
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/egui-wgpu/src/renderer.rs` | `Renderer` compiles its pipelines with the first `update_buffers`, or with the first upload of a sub-pixel atlas (`ensure_pipelines`). It compiles them side by side (`renderer/side_by_side.rs`, **new**) | Compiling delays the first frame of a new device. |
+| `crates/egui-wgpu/src/renderer.rs` | `Renderer` compiles its pipelines with the first `update_buffers`, or with the first upload of a sub-pixel atlas (`ensure_pipelines`). It compiles `egui.wgsl` + `egui_pipeline` and `egui_lcd.wgsl` + `lcd_pipeline` side by side (`renderer/side_by_side.rs`, **new**), and compiles `clear.wgsl` (`ensure_clear_pipeline`) lazily only when a frame emits `Primitive::Clear` | Compiling delays the first frame of a new device, and `Primitive::Clear` is unused by most apps. |
 | `crates/egui-wgpu/src/egui.wgsl` | the manual texture filter is only compiled with `predictable_texture_filtering` (`override manual_texture_filtering`) | Only snapshot tests use it. On D3D12 it was half of the time for the shaders, once per pipeline. |
 | `crates/egui-wgpu/src/winit.rs` | `present_clear` presents one frame of the background colour. `pause` drops the surfaces. `suspend` drops the device too, and keeps only the adapter for `reopen_device`. `prepare` creates the device and the pipelines for a window that is still hidden | On D3D12, listing the adapters opens a device on each of them and takes most of the time. |
 | `crates/egui-wgpu/src/texture_snapshots.rs` | **new**: copies of the user textures, and the options of the font atlas | egui sends a texture only once, but a new device needs all of them again. The atlas is taken from the `Context`. |
@@ -468,8 +468,8 @@ telemetry tick included.
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/egui_software/src/damage.rs` | `DamageTracker` keeps `history`: the tiles each of the last `MAX_BUFFER_AGE - 1` planned frames changed. `plan(.., buffer_age, ..)` repaints this frame's changes ∪ the last `age - 1` entries; age 0, an age beyond the record, or a geometry change is a full repaint. `coalesce_dirty_rects` paints a fragmented set (> 6 rects, or ≥ 3/4 of its box dirty) as its bounding box. | A buffer of age `n` holds the frame `n` presents ago, so it lacks exactly those changes. This is a record per buffer slot, read through softbuffer's own age, not a "we presented" flag (which cannot know that a different buffer came back). The painter walks every shape once per rect, so a ragged union cost more than the box. |
-| `crates/egui_software/src/lib.rs` | `paint_shapes_damaged_aged` (the old entry point delegates with age 1) and `forget_unpresented_frame`. | The record must count presents; a frame that is not presented takes its entry back. |
+| `crates/egui_software/src/damage.rs` | `DamageTracker` keeps `history`: the tiles each of the last `MAX_BUFFER_AGE - 1` planned frames changed (bit-packed into reused `Vec<u64>` slots). `plan(.., buffer_age, ..)` repaints this frame's changes ∪ the last `age - 1` entries; age 0, an age beyond the record, or a geometry change is a full repaint. `coalesce_dirty_rects` uses greedy minimum-waste pairwise merging (absorbing overlaps for strict disjointness, capping at `MAX_DIRTY_RECTS = 12`) and collapses to the bounding box when ≥ 3/4 of it is dirty. | A buffer of age `n` holds the frame `n` presents ago, so it lacks exactly those changes. Greedy merging keeps widely separated dirty islands (such as sidebar cards and a chart edge) separate instead of repainting the whole window, while still capping fragmented strip counts. |
+| `crates/egui_software/src/{lib.rs,span.rs,raster.rs,text.rs,curves.rs,math.rs,target.rs,texture.rs}` | `paint_shapes_damaged_aged` (with clear-elision via leading opaque `fast_rect` strip subtraction) and `forget_unpresented_frame`; shared libm-free rounding helpers (`math.rs`); persistent `Tessellator` and scratch buffer reuse; fast paths for axis-aligned integer-width `LineSegment`s, axis-aligned non-atlas textured rects (1:1 and scanline-hoisted), and rounded/stroked rect interior splits; 4-pixel auto-vectorizable SWAR integer span blending (shared by `span::fill` and translucent uniform triangles); hoisted per-run text curve lookup, direct 4-vertex glyph quad scanning, single-table achromatic LCD blending, and divide-free integer grayscale blending. | Eliminates redundant 15 MB clears, libm `roundf`/`floorf`/`ceilf` calls, per-frame tessellator/scratch allocations, triangle overhead on icons/dividers/rounded cards, and per-glyph curve/float blending overhead while preserving parity with the tessellator. |
 | `crates/eframe/src/native/software_integration.rs` | Passes the buffer age; `should_force_full_paint` forces full only for age 0. An unchanged frame on a visible Wayland window is committed with a 1×1 damage rect; any frame that is not presented calls `forget_unpresented_frame`. | Without the token commit, a repaint request that changes no pixel got no frame callback and spun the loop (the scroll probe hit ~3,500 fps). |
 
 **Coverage:** `tests/buffer_age.rs` simulates 2- and 3-buffer rings (softbuffer's
@@ -534,6 +534,18 @@ they resolved the fallback and override colors.
 
 **Coverage:** `crates/egui_software/tests/faded_text.rs` compares the tessellated vertices with the
 old way, and checks that a static frame with faded text repaints nothing.
+
+### 25. `epaint` + `egui`: allocation-free galley cache hits, reusable glyph raster scratch, lock-free AccessKit checks
+
+| File | Change | Why |
+| --- | --- | --- |
+| `crates/epaint/src/text/{galley_cache.rs,fonts.rs}` | `GalleyCache::layout_simple` hashes `(text, font_id, color, wrap_width)` directly via a stack-allocated 1-element slice matching `LayoutJob::simple`'s `Hash` impl, avoiding `Vec<LayoutSection>` allocation on cache hits | Every `FontsView::layout` / `layout_no_wrap` hit previously allocated a `Vec<LayoutSection>` only to hash and drop it. |
+| `crates/epaint/src/text/{font_face.rs,subpixel.rs}` | Per-thread `RasterScratch` reuses `kurbo::BezPath`, `vello_cpu::RenderContext`, `Pixmap`, `Resources`, and LCD filter row buffer across glyphs; `filter_rgba_alpha_row` reads stride-4 alpha directly without an intermediate `samples: Vec<u8>` | Opening a dialog or warming new font weights rasterizes dozens of glyphs at once; allocating a fresh `vello_cpu` context and pixmap per glyph dominated first-pass frame times. |
+| `crates/egui/src/context.rs` | `ContextShared` mirrors `is_accesskit_enabled` / `accesskit_ever_enabled` in atomics so `is_accesskit_enabled`, `accesskit_node_builder`, `has_accesskit_node`, and `register_accesskit_parent` skip the `Context` lock while AccessKit is off | Tables and custom widgets probe AccessKit hooks on every row/cell even when no screen reader is active. |
+
+**Coverage:** `galley_cache::tests::hash_simple_job_matches_layout_job_simple`,
+`subpixel::tests::filter_rgba_alpha_row_matches_filter_row_bit_for_bit`,
+`context::tests::test_accesskit_enabled_atomic_mirror`, plus all existing `epaint`/`egui` tests.
 
 ## Rebase runbook
 

@@ -93,6 +93,54 @@ self_cell! {
     }
 }
 
+std::thread_local! {
+    /// CLEARCPU (#25): per-thread reusable buffers for glyph outline rasterization, shared
+    /// across all font faces while keeping [`FontFace`] `Send + Sync`.
+    static RASTER_SCRATCH: core::cell::RefCell<RasterScratch> =
+        core::cell::RefCell::new(RasterScratch::default());
+}
+
+/// CLEARCPU (#25): reusable buffers for outline flattening and `vello_cpu` rasterization,
+/// avoiding a fresh `RenderContext`, `Pixmap`, `Resources`, `BezPath`, and LCD filter
+/// staging buffer on every glyph.
+struct RasterScratch {
+    path: kurbo::BezPath,
+    flat_path: kurbo::BezPath,
+    ctx: Option<vello_cpu::RenderContext>,
+    dest: vello_cpu::Pixmap,
+    resources: vello_cpu::Resources,
+    filtered_row: Vec<[u8; 3]>,
+}
+
+impl Default for RasterScratch {
+    fn default() -> Self {
+        Self {
+            path: kurbo::BezPath::new(),
+            flat_path: kurbo::BezPath::new(),
+            ctx: None,
+            dest: vello_cpu::Pixmap::new(1, 1),
+            resources: vello_cpu::Resources::new(),
+            filtered_row: Vec::new(),
+        }
+    }
+}
+
+impl RasterScratch {
+    fn render_context(&mut self, width: u16, height: u16) -> &mut vello_cpu::RenderContext {
+        match &mut self.ctx {
+            Some(ctx) => {
+                ctx.reset_and_resize(width, height);
+                ctx
+            }
+            slot @ None => slot.insert(vello_cpu::RenderContext::new_with(
+                width,
+                height,
+                render_settings(),
+            )),
+        }
+    }
+}
+
 impl FontCell {
     fn px_scale_factor(&self, scale: f32) -> f32 {
         let units_per_em = self.borrow_dependent().metrics.units_per_em as f32;
@@ -109,6 +157,7 @@ impl FontCell {
         bin: SubpixelBin,
         hinting_target: skrifa::outline::Target,
         options: &TextOptions,
+        scratch: &mut RasterScratch,
     ) -> Option<GlyphBitmap> {
         let location: skrifa::instance::LocationRef<'_> = (&metrics.location).into();
 
@@ -116,16 +165,16 @@ impl FontCell {
         // so try those first:
         core::cfg_select! {
             feature = "color_fonts" => {
-                if let Some(bitmap) = self.rasterize_color_glyph(metrics, glyph_id, location) {
+                if let Some(bitmap) = self.rasterize_color_glyph(metrics, glyph_id, location, scratch) {
                     return Some(bitmap);
                 }
             }
             _ => {}
         }
 
-        let mut path = kurbo::BezPath::new();
+        scratch.path.truncate(0);
         let mut pen = VelloPen {
-            path: &mut path,
+            path: &mut scratch.path,
             x_offset: bin.as_float() as f64,
         };
 
@@ -159,32 +208,44 @@ impl FontCell {
             Some(())
         })?;
 
-        let bounds = path.control_box().expand();
+        let bounds = scratch.path.control_box().expand();
         let width = bounds.width() as u16;
         let height = bounds.height() as u16;
         if width == 0 || height == 0 {
             return None;
         }
 
-        // CLEARCPU: per-channel coverage, and exact grayscale coverage. The path below is
-        // upstream's.
+        // CLEARCPU (#2, #25): per-channel coverage, and exact grayscale coverage. The path
+        // below is upstream's, reusing `scratch` buffers instead of allocating per glyph.
         if !options.subpixel.is_off() {
-            return rasterize_subpixel(&flatten_curves(&path), bounds, options);
+            flatten_curves_into(&scratch.path, &mut scratch.flat_path);
+            return rasterize_subpixel(bounds, options, scratch);
         }
-        if options.color_transfer_function == FontColorTransferFunction::AtBlend {
-            path = flatten_curves(&path);
+        let use_flat = options.color_transfer_function == FontColorTransferFunction::AtBlend;
+        if use_flat {
+            flatten_curves_into(&scratch.path, &mut scratch.flat_path);
         }
 
-        let mut ctx = vello_cpu::RenderContext::new_with(width, height, render_settings());
+        let ctx = scratch.render_context(width, height);
         ctx.set_transform(kurbo::Affine::translate((-bounds.x0, -bounds.y0)));
         ctx.set_paint(color::OpaqueColor::<color::Srgb>::WHITE);
-        ctx.fill_path(&path);
-        let mut dest = vello_cpu::Pixmap::new(width, height);
-        let mut resources = vello_cpu::Resources::new();
+        let fill_path = if use_flat {
+            &scratch.flat_path
+        } else {
+            &scratch.path
+        };
+        // Split borrows of `scratch` so `ctx`, `dest`, and `resources` stay disjoint.
+        let ctx = scratch
+            .ctx
+            .as_mut()
+            .expect("render_context initialized ctx above");
+        ctx.fill_path(fill_path);
+        scratch.dest.resize(width, height);
         ctx.flush();
-        ctx.render(&mut dest, &mut resources);
+        ctx.render(&mut scratch.dest, &mut scratch.resources);
 
-        let pixels = dest
+        let pixels = scratch
+            .dest
             .data_as_u8_slice()
             .chunks_exact(4)
             .map(|px| Color32::from_rgba_premultiplied(px[0], px[1], px[2], px[3]))
@@ -226,6 +287,7 @@ impl FontCell {
         metrics: &StyledMetrics,
         glyph_id: GlyphId,
         location: skrifa::instance::LocationRef<'_>,
+        scratch: &mut RasterScratch,
     ) -> Option<GlyphBitmap> {
         use vello_cpu::peniko;
 
@@ -252,11 +314,13 @@ impl FontCell {
         );
         let coords: Vec<i16> = location.coords().iter().map(|c| c.to_bits()).collect();
 
-        let mut ctx =
-            vello_cpu::RenderContext::new_with(canvas_size, canvas_size, render_settings());
-        let mut resources = vello_cpu::Resources::new();
+        scratch.render_context(canvas_size, canvas_size);
+        let ctx = scratch
+            .ctx
+            .as_mut()
+            .expect("render_context initialized ctx above");
         ctx.set_paint(color::OpaqueColor::<color::Srgb>::WHITE);
-        ctx.glyph_run(&mut resources, &font)
+        ctx.glyph_run(&mut scratch.resources, &font)
             .font_size(font_size_px)
             .hint(false)
             .normalized_coords(&coords)
@@ -266,12 +330,12 @@ impl FontCell {
                 y: origin_y as f32,
             }))
             .ok()?;
-        let mut pixmap = vello_cpu::Pixmap::new(canvas_size, canvas_size);
+        scratch.dest.resize(canvas_size, canvas_size);
         ctx.flush();
-        ctx.render(&mut pixmap, &mut resources);
+        ctx.render(&mut scratch.dest, &mut scratch.resources);
 
         let canvas_size = canvas_size as usize;
-        let pixels = pixmap.data_as_u8_slice();
+        let pixels = scratch.dest.data_as_u8_slice();
         let alpha_at = |x: usize, y: usize| pixels[4 * (y * canvas_size + x) + 3];
 
         // Crop to the painted pixels:
@@ -316,18 +380,19 @@ impl FontCell {
     }
 }
 
-/// CLEARCPU: replace the curves of a glyph outline (in pixels) by short lines.
+/// CLEARCPU (#2, #25): replace the curves of a glyph outline (in pixels) by short lines,
+/// writing into a reused `BezPath`.
 ///
 /// `vello_cpu` does this itself, but its lines may be a quarter of a pixel off the curve. In
 /// small text that makes round strokes visibly thinner outside and thicker inside.
-fn flatten_curves(path: &kurbo::BezPath) -> kurbo::BezPath {
+fn flatten_curves_into(path: &kurbo::BezPath, flat: &mut kurbo::BezPath) {
     const TOLERANCE_PX: f64 = 0.01;
-    let mut flat = kurbo::BezPath::new();
+    flat.truncate(0);
     kurbo::flatten(path, TOLERANCE_PX, |element| flat.push(element));
-    flat
 }
 
-/// CLEARCPU: rasterize one glyph outline with per-channel (LCD) coverage.
+/// CLEARCPU (#2, #25): rasterize one glyph outline with per-channel (LCD) coverage,
+/// reading `scratch.flat_path` and reusing `scratch`'s `vello_cpu` and filter buffers.
 ///
 /// The outline is filled at **3x horizontal resolution** so each of a pixel's three
 /// sub-pixels gets its own coverage sample, then a short symmetric FIR filter turns
@@ -338,9 +403,9 @@ fn flatten_curves(path: &kurbo::BezPath) -> kurbo::BezPath {
 /// what `FreeType` and `DirectWrite` both do, and doing it the other way would snap stems
 /// to sub-pixel boundaries and destroy the vertical alignment hinting exists for.
 fn rasterize_subpixel(
-    path: &kurbo::BezPath,
     mut bounds: kurbo::Rect,
     options: &TextOptions,
+    scratch: &mut RasterScratch,
 ) -> Option<GlyphBitmap> {
     // The 5-tap filter reaches 2/3 of a pixel past the outermost lit sub-pixel. Expanding
     // by a whole *physical* pixel keeps the glyph offset an integer number of pixels, which
@@ -355,7 +420,11 @@ fn rasterize_subpixel(
     }
     let w3 = 3 * width;
 
-    let mut ctx = vello_cpu::RenderContext::new_with(w3 as u16, height as u16, render_settings());
+    scratch.render_context(w3 as u16, height as u16);
+    let ctx = scratch
+        .ctx
+        .as_mut()
+        .expect("render_context initialized ctx above");
     // `kurbo::Affine` composes right-to-left: translate into the bitmap, then stretch
     // horizontally by three.
     ctx.set_transform(
@@ -363,26 +432,24 @@ fn rasterize_subpixel(
             * kurbo::Affine::translate((-bounds.x0, -bounds.y0)),
     );
     ctx.set_paint(color::OpaqueColor::<color::Srgb>::WHITE);
-    ctx.fill_path(path);
-    let mut dest = vello_cpu::Pixmap::new(w3 as u16, height as u16);
-    let mut resources = vello_cpu::Resources::new();
+    ctx.fill_path(&scratch.flat_path);
+    scratch.dest.resize(w3 as u16, height as u16);
     ctx.flush();
-    ctx.render(&mut dest, &mut resources);
+    ctx.render(&mut scratch.dest, &mut scratch.resources);
 
-    // The glyph is painted white, so the alpha channel is the coverage.
-    let samples: Vec<u8> = dest
-        .data_as_u8_slice()
-        .iter()
-        .skip(3)
-        .step_by(4)
-        .copied()
-        .collect();
-
+    // The glyph is painted white, so the alpha channel is the coverage; filter directly
+    // from stride-4 RGBA rows without copying into an intermediate `samples: Vec<u8>`.
+    let rgba_bytes = scratch.dest.data_as_u8_slice();
+    let row_stride = w3 * 4;
     let mut pixels = Vec::with_capacity(width * height);
-    let mut filtered = Vec::with_capacity(width);
-    for row in samples.chunks_exact(w3) {
-        crate::text::subpixel::filter_row(row, width, options.lcd_filter, &mut filtered);
-        pixels.extend(filtered.iter().map(|rgb| {
+    for rgba_row in rgba_bytes.chunks_exact(row_stride) {
+        crate::text::subpixel::filter_rgba_alpha_row(
+            rgba_row,
+            width,
+            options.lcd_filter,
+            &mut scratch.filtered_row,
+        );
+        pixels.extend(scratch.filtered_row.iter().map(|rgb| {
             lcd_texel(crate::text::subpixel::apply_cleartype_level(
                 *rgb,
                 options.cleartype_level,
@@ -851,8 +918,16 @@ impl FontFace {
                 .outline_glyphs
                 .prefer_interpreter(),
         );
-        self.font
-            .rasterize_glyph(metrics, glyph_id, bin, hinting_target, options)
+        RASTER_SCRATCH.with(|scratch| {
+            self.font.rasterize_glyph(
+                metrics,
+                glyph_id,
+                bin,
+                hinting_target,
+                options,
+                &mut scratch.borrow_mut(),
+            )
+        })
     }
 }
 

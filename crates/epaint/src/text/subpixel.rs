@@ -175,6 +175,42 @@ pub fn filter_row(samples: &[u8], width: usize, filter: LcdFilter, out: &mut Vec
     }
 }
 
+/// Filter a row of 3x horizontal coverage samples stored as premultiplied RGBA8 pixels
+/// (`dest.data_as_u8_slice()` from `vello_cpu::Pixmap`), reading the alpha byte directly
+/// without an intermediate packed-alpha `Vec<u8>`.
+pub(crate) fn filter_rgba_alpha_row(
+    rgba_row: &[u8],
+    width: usize,
+    filter: LcdFilter,
+    out: &mut Vec<[u8; 3]>,
+) {
+    debug_assert!(
+        filter.is_normalized(),
+        "LCD filter taps must sum to 256, or text renders too light"
+    );
+    let taps = filter.0;
+    let n = rgba_row.len() / 4;
+    out.clear();
+    out.reserve(width);
+
+    for x in 0..width {
+        let mut rgb = [0u8; 3];
+        for (channel, slot) in rgb.iter_mut().enumerate() {
+            let centre = 3 * x + channel;
+            let mut acc = 0u32;
+            for (t, &tap) in taps.iter().enumerate() {
+                let idx = centre as isize + t as isize - 2;
+                if idx < 0 || idx as usize >= n {
+                    continue;
+                }
+                acc += u32::from(tap) * u32::from(rgba_row[idx as usize * 4 + 3]);
+            }
+            *slot = ((acc + 128) >> 8).min(255) as u8;
+        }
+        out.push(rgb);
+    }
+}
+
 /// Blend per-channel coverage toward its grayscale average.
 ///
 /// `level` is `DirectWrite`'s `ClearType` level: 1.0 keeps full sub-pixel coverage, 0.0
@@ -243,6 +279,27 @@ mod tests {
             for (x, rgb) in out.iter().enumerate().take(6).skip(2) {
                 assert_eq!(*rgb, [255, 255, 255], "{f:?} at x={x}");
             }
+        }
+    }
+
+    #[test]
+    fn filter_rgba_alpha_row_matches_filter_row_bit_for_bit() {
+        let samples: Vec<u8> = (0..3 * 12).map(|i| ((i * 37) % 256) as u8).collect();
+        let mut rgba = Vec::with_capacity(samples.len() * 4);
+        for &a in &samples {
+            rgba.extend_from_slice(&[a, a, a, a]);
+        }
+        let mut ref_out = Vec::new();
+        let mut fast_out = Vec::new();
+        for f in [
+            LcdFilter::CLASSIC,
+            LcdFilter::FREETYPE_DEFAULT,
+            LcdFilter::LIGHT,
+            LcdFilter::NONE,
+        ] {
+            filter_row(&samples, 12, f, &mut ref_out);
+            filter_rgba_alpha_row(&rgba, 12, f, &mut fast_out);
+            assert_eq!(fast_out, ref_out, "{f:?}");
         }
     }
 

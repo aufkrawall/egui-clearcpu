@@ -459,8 +459,17 @@ impl FontsView<'_> {
         color: Color32,
         wrap_width: f32,
     ) -> Arc<Galley> {
-        let job = LayoutJob::simple(text, font_id, color, wrap_width);
-        self.layout_job(job)
+        // CLEARCPU (#25): avoid allocating `Vec<LayoutSection>` on cache hits.
+        *self.used_since_begin_pass = true;
+        self.galley_cache.layout_simple(
+            self.fonts,
+            self.pixels_per_point,
+            text,
+            font_id,
+            color,
+            wrap_width,
+            true,
+        )
     }
 
     /// Will line break at `\n`.
@@ -468,8 +477,7 @@ impl FontsView<'_> {
     /// The implementation uses memoization so repeated calls are cheap.
     #[inline]
     pub fn layout_no_wrap(&mut self, text: String, font_id: FontId, color: Color32) -> Arc<Galley> {
-        let job = LayoutJob::simple(text, font_id, color, f32::INFINITY);
-        self.layout_job(job)
+        self.layout(text, font_id, color, f32::INFINITY)
     }
 
     /// Like [`Self::layout`], made for when you want to pick a color for the text later.

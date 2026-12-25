@@ -3,8 +3,12 @@ use alloc::sync::Arc;
 use emath::OrderedFloat;
 use nohash_hasher::IntMap;
 
-use crate::text::{
-    ByteIndex, Galley, LayoutJob, LayoutSection, fonts::FontsImpl, text_layout::layout,
+use crate::{
+    Color32, CornerRadius, FontId, Margin, Stroke,
+    text::{
+        ByteIndex, ByteRange, Galley, LayoutJob, LayoutSection, TextWrapping, VariationCoords,
+        fonts::FontsImpl, text_layout::layout,
+    },
 };
 
 /// A laid-out [`Galley`], and what we need to know to evict it.
@@ -135,6 +139,46 @@ impl GalleyCache {
             .1
     }
 
+    /// CLEARCPU (#25): cache-hit fast path for [`LayoutJob::simple`] that hashes the
+    /// parameters directly without allocating a `Vec<LayoutSection>` when the galley is
+    /// already cached.
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn layout_simple(
+        &mut self,
+        fonts: &mut FontsImpl,
+        pixels_per_point: f32,
+        text: String,
+        font_id: FontId,
+        color: Color32,
+        mut wrap_width: f32,
+        allow_split_paragraphs: bool,
+    ) -> Arc<Galley> {
+        if wrap_width.is_finite() {
+            wrap_width = wrap_width.round();
+        }
+        let hash = hash_simple_job(&text, &font_id, color, wrap_width, pixels_per_point);
+        if let Some(cached) = self.cache.get_mut(&hash) {
+            cached.last_used = self.generation;
+            let galley = Arc::clone(&cached.galley);
+            if let Some(children) = cached.children.as_ref().map(Arc::clone) {
+                for child_hash in children.iter() {
+                    if let Some(cached_child) = self.cache.get_mut(child_hash) {
+                        cached_child.last_used = self.generation;
+                    }
+                }
+            }
+            return galley;
+        }
+        let job = LayoutJob::simple(text, font_id, color, wrap_width);
+        debug_assert_eq!(
+            crate::util::hash((&job, OrderedFloat(pixels_per_point))),
+            hash,
+            "hash_simple_job must match LayoutJob::simple's Hash implementation"
+        );
+        self.layout_internal(fonts, job, pixels_per_point, allow_split_paragraphs)
+            .1
+    }
+
     /// Split on `\n` and lay out (and cache) each paragraph individually.
     fn layout_each_paragraph_individually(
         &mut self,
@@ -258,6 +302,84 @@ impl GalleyCache {
     }
 }
 
+/// CLEARCPU (#25): computes the exact same hash as
+/// `crate::util::hash((&LayoutJob::simple(text, font_id, color, max_width), OrderedFloat(ppp)))`
+/// without allocating a `Vec<LayoutSection>`.
+#[inline]
+fn hash_simple_job(
+    text: &str,
+    font_id: &FontId,
+    color: Color32,
+    max_width: f32,
+    pixels_per_point: f32,
+) -> u64 {
+    struct SimpleSection<'a> {
+        byte_range: ByteRange,
+        font_id: &'a FontId,
+        color: Color32,
+    }
+
+    impl core::hash::Hash for SimpleSection<'_> {
+        #[inline]
+        fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+            // Mirrors `LayoutSection::hash` + `TextFormat::hash` for `TextFormat::simple`.
+            OrderedFloat(0.0f32).hash(state); // leading_space
+            OrderedFloat(0.0f32).hash(state); // wrap_indent
+            self.byte_range.hash(state);
+            self.font_id.hash(state);
+            OrderedFloat(0.0f32).hash(state); // extra_letter_spacing
+            // line_height is `None`, which `TextFormat::hash` skips.
+            self.color.hash(state);
+            Color32::TRANSPARENT.hash(state); // background
+            OrderedFloat(1.0f32).hash(state); // expand_bg
+            Margin::ZERO.hash(state); // background_margin
+            CornerRadius::ZERO.hash(state); // background_corner_radius
+            Stroke::NONE.hash(state); // background_stroke
+            VariationCoords::default().hash(state); // coords
+            false.hash(state); // italics
+            Stroke::NONE.hash(state); // underline
+            Stroke::NONE.hash(state); // strikethrough
+            emath::Align::BOTTOM.hash(state); // valign
+        }
+    }
+
+    struct SimpleJob<'a> {
+        text: &'a str,
+        section: SimpleSection<'a>,
+        wrap: TextWrapping,
+    }
+
+    impl core::hash::Hash for SimpleJob<'_> {
+        #[inline]
+        fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+            // Mirrors `LayoutJob::hash` for `LayoutJob::simple`.
+            self.text.hash(state);
+            core::slice::from_ref(&self.section).hash(state);
+            self.wrap.hash(state);
+            OrderedFloat(0.0f32).hash(state); // first_row_min_height
+            true.hash(state); // break_on_newline
+            emath::Align::LEFT.hash(state); // halign
+            false.hash(state); // justify
+            true.hash(state); // round_output_to_gui
+            false.hash(state); // keep_trailing_whitespace
+        }
+    }
+
+    let job = SimpleJob {
+        text,
+        section: SimpleSection {
+            byte_range: ByteIndex::ZERO..ByteIndex(text.len()),
+            font_id,
+            color,
+        },
+        wrap: TextWrapping {
+            max_width,
+            ..Default::default()
+        },
+    };
+    crate::util::hash((&job, OrderedFloat(pixels_per_point)))
+}
+
 /// If true, lay out and cache each paragraph (sections separated by newlines) individually.
 ///
 /// This makes it much faster to re-layout the full text when only a portion of it has changed since last frame, i.e. when editing somewhere in a file with thousands of lines/paragraphs.
@@ -272,9 +394,7 @@ fn should_cache_each_paragraph_individually(job: &LayoutJob) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::{FontDefinitions, FontFamily, FontId, TextOptions, TextWrapping};
-    use crate::{Stroke, text::TextFormat};
-    use ecolor::Color32;
+    use crate::text::{FontDefinitions, FontFamily, TextFormat, TextOptions};
     use emath::Align;
 
     fn jobs() -> Vec<LayoutJob> {
@@ -472,6 +592,40 @@ mod tests {
                             galley_unwrapped.intrinsic_size(),
                             galley_unwrapped.size(),
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hash_simple_job_matches_layout_job_simple() {
+        for text in ["", "hello", "12.3%", "multi\nline\ntext", "Üñîçødê"] {
+            for font_id in [
+                FontId::proportional(12.0),
+                FontId::monospace(14.0),
+                FontId::new(13.5, FontFamily::Name("Custom".into())),
+            ] {
+                for color in [
+                    Color32::WHITE,
+                    Color32::PLACEHOLDER,
+                    Color32::from_rgb(10, 20, 30),
+                ] {
+                    for max_width in [f32::INFINITY, 0.0, 120.0, 400.0] {
+                        for ppp in [1.0f32, 1.5, 2.0] {
+                            let job = LayoutJob::simple(
+                                text.to_owned(),
+                                font_id.clone(),
+                                color,
+                                max_width,
+                            );
+                            let expected = crate::util::hash((&job, OrderedFloat(ppp)));
+                            let actual = hash_simple_job(text, &font_id, color, max_width, ppp);
+                            assert_eq!(
+                                actual, expected,
+                                "mismatch for text={text:?} font={font_id:?} width={max_width} ppp={ppp}"
+                            );
+                        }
                     }
                 }
             }

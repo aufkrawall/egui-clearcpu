@@ -3,6 +3,29 @@
 Changes of this fork relative to upstream egui. Upstream's own changes are in
 [CHANGELOG.md](CHANGELOG.md). Tags are named `<egui release>-clearcpu.<n>`.
 
+## Unreleased
+
+### Improved
+
+- **CPU renderer, damage coalescing and fast paths:** widely separated dirty regions (such as
+  sidebar cards and a chart edge) now merge greedily by minimum wasted area instead of collapsing
+  into one full-window bounding box; leading opaque panels skip redundant background clears;
+  axis-aligned integer-width line segments, non-atlas textured rectangles (icons), and large
+  rounded/stroked rectangle interiors take dedicated fast paths instead of full-area triangle
+  rasterization; and all remaining libm rounding calls, per-frame tessellator rebuilds, and
+  per-frame damage-history allocations are removed.
+- **CPU renderer, blending and text blitting:** translucent fills and uniform triangles share a
+  4-pixel auto-vectorizable integer SWAR blender; text blitting hoists curve lookups per color run,
+  walks standard 4-vertex glyph quads directly, uses a single 256-byte table for achromatic LCD
+  text, and uses divide-free integer blending for opaque LCD and grayscale glyphs.
+- **Text layout, glyph rasterization, and AccessKit overhead:** `FontsView::layout` /
+  `layout_no_wrap` cache hits no longer allocate `Vec<LayoutSection>`; glyph rasterization reuses
+  per-thread `vello_cpu` and `kurbo::BezPath` scratch buffers and filters RGBA alpha in place; and
+  AccessKit queries skip acquiring the `Context` lock while AccessKit is disabled.
+- **GPU renderer startup:** `egui-wgpu` now creates the `egui.wgsl` shader module in parallel with
+  the LCD pipeline and compiles the `clear.wgsl` pipeline lazily only when a frame emits
+  `Primitive::Clear`.
+
 ## 0.38.1-clearcpu.5 - 2026-12-24
 
 ### Improved
