@@ -136,3 +136,57 @@ impl Default for TextOptions {
         }
     }
 }
+
+// CLEARCPU (#2): separate options that affect rasterized atlas bitmaps from options that
+// only affect renderer-side blending (`Rgb` <-> `Bgr`, gamma, contrast) so monitor switches
+// and blend tuning never force a full atlas rebuild, and treat `NaN` consistently so an
+// invalid float cannot rebuild the atlas on every frame.
+impl TextOptions {
+    #[inline]
+    fn same_f32(a: f32, b: f32) -> bool {
+        a == b || (a.is_nan() && b.is_nan())
+    }
+
+    #[inline]
+    fn normalized_cleartype_level(level: f32) -> f32 {
+        if level.is_nan() {
+            1.0
+        } else {
+            level.clamp(0.0, 1.0)
+        }
+    }
+
+    /// Whether two [`TextOptions`] produce identical glyph bitmaps in the font atlas.
+    pub(crate) fn same_atlas_contents(&self, other: &Self) -> bool {
+        if self.max_texture_side != other.max_texture_side
+            || self.color_transfer_function != other.color_transfer_function
+            || self.font_hinting != other.font_hinting
+            || self.subpixel_binning != other.subpixel_binning
+            || self.subpixel.is_off() != other.subpixel.is_off()
+        {
+            return false;
+        }
+        if self.subpixel.is_off() {
+            return true;
+        }
+        self.lcd_filter == other.lcd_filter
+            && Self::same_f32(
+                Self::normalized_cleartype_level(self.cleartype_level),
+                Self::normalized_cleartype_level(other.cleartype_level),
+            )
+    }
+
+    /// Field-wise equality treating `NaN == NaN` so invalid floats never cause per-frame churn.
+    pub(crate) fn same_options(&self, other: &Self) -> bool {
+        self.max_texture_side == other.max_texture_side
+            && self.color_transfer_function == other.color_transfer_function
+            && self.font_hinting == other.font_hinting
+            && self.subpixel_binning == other.subpixel_binning
+            && self.subpixel == other.subpixel
+            && self.lcd_filter == other.lcd_filter
+            && Self::same_f32(self.cleartype_level, other.cleartype_level)
+            && Self::same_f32(self.text_gamma, other.text_gamma)
+            && Self::same_f32(self.text_contrast, other.text_contrast)
+            && Self::same_f32(self.text_grayscale_contrast, other.text_grayscale_contrast)
+    }
+}

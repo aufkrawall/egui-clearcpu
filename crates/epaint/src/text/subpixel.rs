@@ -18,11 +18,9 @@
 //! * **Gamma and contrast.** Blending coverage linearly in sRGB makes light-on-dark text
 //!   look bloated and dark-on-light text look anaemic. Windows blends in a
 //!   gamma-corrected space with a contrast boost; [`crate::text::TextOptions`] carries
-//!   those parameters and the *renderer* applies them where its blend model can. The
-//!   software renderer implements the nonlinear destination-gamma curve; fixed-function
-//!   dual-source WGPU blending calibrates per-channel blend weights against
-//!   [`crate::text::TextOptions::text_background_luma`] to match it on both `Unorm` and
-//!   `sRGB` targets without framebuffer reads.
+//!   those parameters (`text_gamma`, `text_contrast`, `text_grayscale_contrast`) and
+//!   [`crate::text::GlyphBlend`] derives the shared alpha-correction parameters that
+//!   both the software and GPU renderers apply at blend time.
 //!
 //! # Why the atlas needs no new format
 //!
@@ -218,7 +216,7 @@ pub(crate) fn filter_rgba_alpha_row(
 /// `ClearType` tuner, and honouring it is part of "done properly".
 #[inline]
 pub fn apply_cleartype_level(rgb: [u8; 3], level: f32) -> [u8; 3] {
-    if level >= 1.0 {
+    if level.is_nan() || level >= 1.0 {
         return rgb;
     }
     let level = level.clamp(0.0, 1.0);
@@ -352,6 +350,21 @@ mod tests {
         assert_eq!(gray[1], gray[2], "0.0 must be fully gray");
         let half = apply_cleartype_level(rgb, 0.5);
         assert!(half[0] < rgb[0] && half[0] > gray[0], "0.5 sits between");
+    }
+
+    #[test]
+    fn cleartype_level_handles_non_finite_values() {
+        let rgb = [255, 128, 0];
+        assert_eq!(
+            apply_cleartype_level(rgb, f32::NAN),
+            rgb,
+            "NaN must fall back to full coverage rather than zeroing channels"
+        );
+        assert_eq!(apply_cleartype_level(rgb, f32::INFINITY), rgb);
+        assert_eq!(
+            apply_cleartype_level(rgb, f32::NEG_INFINITY),
+            apply_cleartype_level(rgb, 0.0)
+        );
     }
 
     #[test]

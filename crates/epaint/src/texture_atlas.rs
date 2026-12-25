@@ -143,6 +143,11 @@ impl TextureAtlas {
         &self.options
     }
 
+    /// CLEARCPU (#2): update blend-only [`TextOptions`] without discarding the atlas image.
+    pub(crate) fn set_options_in_place(&mut self, options: TextOptions) {
+        self.options = options;
+    }
+
     pub fn resolution(&self) -> [usize; 2] {
         self.image.resolution()
     }

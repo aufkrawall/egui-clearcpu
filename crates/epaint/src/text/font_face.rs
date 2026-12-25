@@ -126,6 +126,10 @@ impl Default for RasterScratch {
 }
 
 impl RasterScratch {
+    /// Drop retained render buffers after an unusually large glyph so one giant heading or
+    /// emoji does not pin tens of megabytes in thread-local storage for the process lifetime.
+    const MAX_RETAINED_PIXELS: usize = 256 * 256;
+
     fn render_context(&mut self, width: u16, height: u16) -> &mut vello_cpu::RenderContext {
         match &mut self.ctx {
             Some(ctx) => {
@@ -137,6 +141,15 @@ impl RasterScratch {
                 height,
                 render_settings(),
             )),
+        }
+    }
+
+    fn shrink_if_oversized(&mut self, width: u16, height: u16) {
+        if usize::from(width) * usize::from(height) > Self::MAX_RETAINED_PIXELS {
+            self.ctx = None;
+            self.dest = vello_cpu::Pixmap::new(1, 1);
+            self.filtered_row.clear();
+            self.filtered_row.shrink_to_fit();
         }
     }
 }
@@ -250,6 +263,7 @@ impl FontCell {
             .chunks_exact(4)
             .map(|px| Color32::from_rgba_premultiplied(px[0], px[1], px[2], px[3]))
             .collect();
+        scratch.shrink_if_oversized(width, height);
         let image = ColorImage::new([width as usize, height as usize], pixels);
 
         Some(GlyphBitmap {
@@ -314,13 +328,18 @@ impl FontCell {
         );
         let coords: Vec<i16> = location.coords().iter().map(|c| c.to_bits()).collect();
 
+        // Use a local `Resources` here rather than `scratch.resources`: `glyph_run` lazily
+        // allocates a 4096x4096 glyph atlas inside `Resources`, which would otherwise stay
+        // pinned in thread-local storage for the lifetime of the thread.
+        let mut resources = vello_cpu::Resources::new();
         scratch.render_context(canvas_size, canvas_size);
         let ctx = scratch
             .ctx
             .as_mut()
             .expect("render_context initialized ctx above");
         ctx.set_paint(color::OpaqueColor::<color::Srgb>::WHITE);
-        ctx.glyph_run(&mut scratch.resources, &font)
+        let filled = ctx
+            .glyph_run(&mut resources, &font)
             .font_size(font_size_px)
             .hint(false)
             .normalized_coords(&coords)
@@ -329,20 +348,24 @@ impl FontCell {
                 x: origin_x as f32,
                 y: origin_y as f32,
             }))
-            .ok()?;
+            .is_ok();
+        if !filled {
+            scratch.shrink_if_oversized(canvas_size, canvas_size);
+            return None;
+        }
         scratch.dest.resize(canvas_size, canvas_size);
         ctx.flush();
-        ctx.render(&mut scratch.dest, &mut scratch.resources);
+        ctx.render(&mut scratch.dest, &mut resources);
 
-        let canvas_size = canvas_size as usize;
+        let canvas_size_usize = canvas_size as usize;
         let pixels = scratch.dest.data_as_u8_slice();
-        let alpha_at = |x: usize, y: usize| pixels[4 * (y * canvas_size + x) + 3];
+        let alpha_at = |x: usize, y: usize| pixels[4 * (y * canvas_size_usize + x) + 3];
 
         // Crop to the painted pixels:
-        let mut min = [canvas_size, canvas_size];
+        let mut min = [canvas_size_usize, canvas_size_usize];
         let mut max = [0, 0];
-        for y in 0..canvas_size {
-            for x in 0..canvas_size {
+        for y in 0..canvas_size_usize {
+            for x in 0..canvas_size_usize {
                 if alpha_at(x, y) != 0 {
                     min = [min[0].min(x), min[1].min(y)];
                     max = [max[0].max(x + 1), max[1].max(y + 1)];
@@ -350,6 +373,7 @@ impl FontCell {
             }
         }
         if max[0] <= min[0] || max[1] <= min[1] {
+            scratch.shrink_if_oversized(canvas_size, canvas_size);
             return None; // Nothing painted
         }
         let width = max[0] - min[0];
@@ -358,7 +382,7 @@ impl FontCell {
         let cropped: Vec<Color32> = (min[1]..max[1])
             .flat_map(|y| (min[0]..max[0]).map(move |x| (x, y)))
             .map(|(x, y)| {
-                let i = 4 * (y * canvas_size + x);
+                let i = 4 * (y * canvas_size_usize + x);
                 // `vello_cpu::Pixmap` holds premultiplied RGBA8:
                 Color32::from_rgba_premultiplied(
                     pixels[i],
@@ -368,6 +392,7 @@ impl FontCell {
                 )
             })
             .collect();
+        scratch.shrink_if_oversized(canvas_size, canvas_size);
 
         Some(GlyphBitmap {
             image: ColorImage::new([width, height], cropped),
@@ -456,6 +481,7 @@ fn rasterize_subpixel(
             ))
         }));
     }
+    scratch.shrink_if_oversized(w3 as u16, height as u16);
 
     Some(GlyphBitmap {
         image: ColorImage::new([width, height], pixels),

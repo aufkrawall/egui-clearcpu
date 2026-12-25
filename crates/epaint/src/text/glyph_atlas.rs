@@ -233,6 +233,12 @@ impl GlyphAtlas {
         self.atlas.options()
     }
 
+    /// CLEARCPU (#2): update blend-only [`TextOptions`] without clearing cached glyphs.
+    #[inline]
+    pub fn set_options_in_place(&mut self, options: TextOptions) {
+        self.atlas.set_options_in_place(options);
+    }
+
     #[inline]
     pub fn atlas(&self) -> &TextureAtlas {
         &self.atlas

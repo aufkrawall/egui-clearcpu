@@ -54,6 +54,11 @@ impl FaceStore {
         }
     }
 
+    /// CLEARCPU (#2): record blend-only [`TextOptions`] changes without reconfiguring faces.
+    pub fn set_options_in_place(&mut self, options: TextOptions) {
+        self.options = options;
+    }
+
     /// Parse a font and add it, unless a font with the same name is already installed.
     pub fn install(
         &mut self,

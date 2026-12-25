@@ -175,10 +175,17 @@ impl Fonts {
     /// This function will react to changes in [`TextOptions`],
     /// as well as notice when the font atlas is getting full, and handle that.
     pub fn begin_pass(&mut self, options: TextOptions, viewport_key: ViewportKey) {
-        if self.fonts.options() != &options {
+        // CLEARCPU (#2): blend-only changes (`Rgb` <-> `Bgr`, gamma, contrast) and unused
+        // LCD fields while subpixel is off do not change atlas bitmaps, so update them in
+        // place without discarding the atlas or cached galleys.
+        let current = self.fonts.options();
+        if !current.same_atlas_contents(&options) {
             self.fonts.set_options(options);
             self.galley_caches.clear(); // Galleys point into the old atlas.
-        } else if 0.8 < self.fonts.glyphs.fill_ratio() {
+        } else if !current.same_options(&options) {
+            self.fonts.set_options_in_place(options);
+        }
+        if 0.8 < self.fonts.glyphs.fill_ratio() {
             // The parsed faces are still fine; only the bitmaps need to go.
             self.fonts.glyphs.clear();
             self.galley_caches.clear(); // Galleys point into the old atlas.
@@ -568,6 +575,12 @@ impl FontsImpl {
     pub fn set_options(&mut self, options: TextOptions) {
         self.faces.set_options(options);
         self.glyphs = GlyphAtlas::new(options);
+    }
+
+    /// CLEARCPU (#2): update blend-only [`TextOptions`] while keeping the atlas and faces warm.
+    pub fn set_options_in_place(&mut self, options: TextOptions) {
+        self.faces.set_options_in_place(options);
+        self.glyphs.set_options_in_place(options);
     }
 
     /// Also use this glyph rasterizer.
@@ -972,5 +985,87 @@ mod tests {
 
         let width = view.glyph_width(&FontId::new(12.0, FontFamily::Proportional), ' ');
         assert_eq!(width, 0.0);
+    }
+
+    #[test]
+    fn blend_only_text_option_changes_keep_atlas_and_galleys_warm() {
+        use crate::text::{LcdFilter, SubpixelMode};
+
+        let mut opts = TextOptions {
+            subpixel: SubpixelMode::Rgb,
+            ..Default::default()
+        };
+        let mut fonts = Fonts::new(opts, FontDefinitions::default());
+        let vp = ViewportKey::new(1);
+        let font_id = FontId::proportional(14.0);
+
+        fonts.begin_pass(opts, vp);
+        let g0 = fonts
+            .with_pixels_per_point_for_viewport(1.0, vp)
+            .layout_no_wrap("Subpixel atlas".to_owned(), font_id.clone(), Color32::WHITE);
+        let _ = fonts.font_image_delta();
+
+        // Switching RGB <-> BGR or tweaking blend gamma/contrast must not rebuild the atlas
+        // or drop cached galleys.
+        opts.subpixel = SubpixelMode::Bgr;
+        opts.text_gamma = 2.0;
+        opts.text_contrast = 0.75;
+        opts.text_grayscale_contrast = 0.5;
+        fonts.begin_pass(opts, vp);
+        assert_eq!(fonts.options().subpixel, SubpixelMode::Bgr);
+        assert_eq!(fonts.options().text_gamma, 2.0);
+        assert!(
+            fonts.font_image_delta().is_none(),
+            "blend-only changes must not invalidate the atlas"
+        );
+        let g1 = fonts
+            .with_pixels_per_point_for_viewport(1.0, vp)
+            .layout_no_wrap("Subpixel atlas".to_owned(), font_id.clone(), Color32::WHITE);
+        assert!(Arc::ptr_eq(&g0, &g1), "galley cache must survive");
+
+        // Changing a rasterization parameter (LCD filter while subpixel is on) DOES rebuild.
+        opts.lcd_filter = LcdFilter::CLASSIC;
+        fonts.begin_pass(opts, vp);
+        assert!(
+            fonts.font_image_delta().is_some(),
+            "filter change must rebuild the atlas"
+        );
+        let g2 = fonts
+            .with_pixels_per_point_for_viewport(1.0, vp)
+            .layout_no_wrap("Subpixel atlas".to_owned(), font_id, Color32::WHITE);
+        assert!(!Arc::ptr_eq(&g1, &g2), "galley cache must be cleared");
+    }
+
+    #[test]
+    fn nan_text_options_do_not_rebuild_atlas_every_frame() {
+        use crate::text::SubpixelMode;
+
+        let opts = TextOptions {
+            subpixel: SubpixelMode::Rgb,
+            cleartype_level: f32::NAN,
+            text_gamma: f32::NAN,
+            text_contrast: f32::NAN,
+            text_grayscale_contrast: f32::NAN,
+            ..Default::default()
+        };
+        let mut fonts = Fonts::new(opts, FontDefinitions::default());
+        let vp = ViewportKey::new(1);
+        let font_id = FontId::proportional(14.0);
+
+        fonts.begin_pass(opts, vp);
+        let g0 = fonts
+            .with_pixels_per_point_for_viewport(1.0, vp)
+            .layout_no_wrap("NaN guard".to_owned(), font_id.clone(), Color32::WHITE);
+        let _ = fonts.font_image_delta();
+
+        fonts.begin_pass(opts, vp);
+        assert!(
+            fonts.font_image_delta().is_none(),
+            "identical NaN options must not trigger an atlas rebuild"
+        );
+        let g1 = fonts
+            .with_pixels_per_point_for_viewport(1.0, vp)
+            .layout_no_wrap("NaN guard".to_owned(), font_id, Color32::WHITE);
+        assert!(Arc::ptr_eq(&g0, &g1));
     }
 }
