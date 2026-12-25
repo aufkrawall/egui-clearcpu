@@ -107,6 +107,9 @@ pub struct State {
 
     pointer_pos_in_points: Option<egui::Pos2>,
     any_pointer_button_down: bool,
+    /// CLEARCPU (#10): bitmask of currently pressed desktop mouse buttons so drags are
+    /// treated as active pointer input without enabling `simulate_touch_screen`.
+    pressed_pointer_buttons: u8,
     input_pacing: input_pacing::InputPacing,
     current_cursor_icon: Option<egui::CursorIcon>,
 
@@ -191,6 +194,7 @@ impl State {
             modifiers: egui::Modifiers::default(),
             pointer_pos_in_points: None,
             any_pointer_button_down: false,
+            pressed_pointer_buttons: 0,
             input_pacing: Default::default(),
             current_cursor_icon: None,
             current_custom_cursor: None,
@@ -440,7 +444,7 @@ impl State {
                             &input_pacing::PointerMove {
                                 old_pos,
                                 new_pos,
-                                is_active: self.any_pointer_button_down || is_using_pointer,
+                                is_active: self.has_pointer_button_down() || is_using_pointer,
                             },
                         )
                     }),
@@ -533,6 +537,7 @@ impl State {
                     // Avoid sticky modifiers when focus is lost (egui clears its own copy too).
                     self.modifiers = egui::Modifiers::default();
                     self.any_pointer_button_down = false;
+                    self.pressed_pointer_buttons = 0;
                 }
                 self.egui_input
                     .events
@@ -881,7 +886,7 @@ impl State {
     ///
     /// Returns `true` if the event was sent to egui.
     pub fn on_mouse_motion(&mut self, delta: (f64, f64)) -> bool {
-        if !self.is_pointer_in_window() && !self.any_pointer_button_down {
+        if !self.is_pointer_in_window() && !self.has_pointer_button_down() {
             return false;
         }
 
@@ -899,7 +904,11 @@ impl State {
 
     /// Returns `true` if any pointer button is currently held down.
     pub fn is_any_pointer_button_down(&self) -> bool {
-        self.any_pointer_button_down
+        self.has_pointer_button_down()
+    }
+
+    fn has_pointer_button_down(&self) -> bool {
+        self.any_pointer_button_down || self.pressed_pointer_buttons != 0
     }
 
     /// Call this when there is a new [`accesskit::ActionRequest`].
@@ -921,8 +930,14 @@ impl State {
             return;
         };
         let pressed = state == winit::event::ElementState::Pressed;
+        let bit = pointer_button_bit(button);
 
         if let Some(pos) = self.pointer_pos_in_points {
+            if pressed {
+                self.pressed_pointer_buttons |= bit;
+            } else {
+                self.pressed_pointer_buttons &= !bit;
+            }
             self.egui_input.events.push(egui::Event::PointerButton {
                 pos,
                 button,
@@ -967,6 +982,8 @@ impl State {
                 }
             }
         } else if !pressed {
+            let was_pressed = (self.pressed_pointer_buttons & bit) != 0;
+            self.pressed_pointer_buttons &= !bit;
             // CLEARCPU: When the cursor leaves the window during a drag
             // (`WindowEvent::CursorLeft` clears `pointer_pos_in_points`) or
             // Win32 mouse capture is broken (`WM_CAPTURECHANGED` synthesizes a
@@ -989,9 +1006,10 @@ impl State {
                     } if *b == button => Some((*pressed, *pos)),
                     _ => None,
                 });
-            let is_down = pending_press
-                .map(|(p, _)| p)
-                .unwrap_or_else(|| self.egui_ctx.input(|i| i.pointer.button_down(button)));
+            let is_down = was_pressed
+                || pending_press
+                    .map(|(p, _)| p)
+                    .unwrap_or_else(|| self.egui_ctx.input(|i| i.pointer.button_down(button)));
             if is_down {
                 self.egui_input
                     .events
@@ -1049,10 +1067,11 @@ impl State {
                 });
             }
         } else {
+            let any_button_down = self.has_pointer_button_down();
             input_pacing::push_pointer_moved(
                 &mut self.egui_input.events,
                 pos_in_points,
-                self.any_pointer_button_down,
+                any_button_down,
             );
         }
     }
@@ -2788,6 +2807,16 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
     }
 }
 
+fn pointer_button_bit(button: egui::PointerButton) -> u8 {
+    match button {
+        egui::PointerButton::Primary => 1 << 0,
+        egui::PointerButton::Secondary => 1 << 1,
+        egui::PointerButton::Middle => 1 << 2,
+        egui::PointerButton::Extra1 => 1 << 3,
+        egui::PointerButton::Extra2 => 1 << 4,
+    }
+}
+
 #[cfg(test)]
 mod held_button_tests {
     use super::*;
@@ -2828,5 +2857,57 @@ mod held_button_tests {
         // Win32 capture during a press) would be wrong.
         assert!(!ctx.input(|i| i.pointer.primary_clicked()));
         assert!(!ctx.input(|i| i.pointer.any_click()));
+        assert!(!state.is_any_pointer_button_down());
+    }
+
+    #[test]
+    fn desktop_pointer_button_tracking_handles_overlapping_buttons_and_uncoalesced_drags() {
+        struct NoDisplay;
+        impl raw_window_handle::HasDisplayHandle for NoDisplay {
+            fn display_handle(
+                &self,
+            ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError>
+            {
+                Err(raw_window_handle::HandleError::NotSupported)
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut state = State::new(ctx, ViewportId::ROOT, &NoDisplay, None, None, None);
+        assert!(!state.is_any_pointer_button_down());
+
+        state.pointer_pos_in_points = Some(egui::pos2(10.0, 10.0));
+        state.on_mouse_button_input(ElementState::Pressed, winit::event::MouseButton::Left);
+        state.on_mouse_button_input(ElementState::Pressed, winit::event::MouseButton::Right);
+        assert!(state.is_any_pointer_button_down());
+
+        // While dragging on desktop, consecutive pointer moves must not be coalesced.
+        let any_down = state.has_pointer_button_down();
+        input_pacing::push_pointer_moved(
+            &mut state.egui_input.events,
+            egui::pos2(20.0, 10.0),
+            any_down,
+        );
+        let any_down = state.has_pointer_button_down();
+        input_pacing::push_pointer_moved(
+            &mut state.egui_input.events,
+            egui::pos2(30.0, 10.0),
+            any_down,
+        );
+        let move_count = state
+            .egui_input
+            .events
+            .iter()
+            .filter(|e| matches!(e, egui::Event::PointerMoved(_)))
+            .count();
+        assert_eq!(move_count, 2);
+
+        // Releasing one button while another stays pressed must keep `is_any_pointer_button_down` true.
+        state.on_mouse_button_input(ElementState::Released, winit::event::MouseButton::Left);
+        assert!(state.is_any_pointer_button_down());
+
+        // Releasing the remaining button clears the mask.
+        state.on_mouse_button_input(ElementState::Released, winit::event::MouseButton::Right);
+        assert!(!state.is_any_pointer_button_down());
     }
 }

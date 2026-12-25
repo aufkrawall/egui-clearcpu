@@ -54,8 +54,8 @@ pub fn wheel_repaint_stats_take() -> WheelRepaintStats {
     core::mem::take(&mut *WHEEL_REPAINT_STATS.lock())
 }
 
-fn stable_rect_id() -> Id {
-    Id::unique("egui-winit/pointer-stable-rect")
+fn stable_rect_id(viewport_id: ViewportId) -> Id {
+    Id::unique(("egui-winit/pointer-stable-rect", viewport_id))
 }
 
 /// Declares that the image does not change while the pointer moves within `rect`.
@@ -67,20 +67,22 @@ fn stable_rect_id() -> Id {
 /// Several rects in one frame are intersected. Call [`clear_pointer_stable_rect`] at the start of
 /// each frame.
 pub fn set_pointer_stable_rect(ctx: &egui::Context, rect: Rect) {
+    let id = stable_rect_id(ctx.viewport_id());
     ctx.data_mut(|data| {
-        let previous = data.get_temp::<Rect>(stable_rect_id());
+        let previous = data.get_temp::<Rect>(id);
         let rect = previous.map_or(rect, |previous| previous.intersect(rect));
-        data.insert_temp(stable_rect_id(), rect);
+        data.insert_temp(id, rect);
     });
 }
 
 /// Forgets the rect of [`set_pointer_stable_rect`].
 pub fn clear_pointer_stable_rect(ctx: &egui::Context) {
-    ctx.data_mut(|data| data.remove::<Rect>(stable_rect_id()));
+    let id = stable_rect_id(ctx.viewport_id());
+    ctx.data_mut(|data| data.remove::<Rect>(id));
 }
 
-fn is_outside_stable_rect(ctx: &egui::Context, pos: Pos2) -> bool {
-    ctx.data(|data| data.get_temp::<Rect>(stable_rect_id()))
+fn is_outside_stable_rect(ctx: &egui::Context, viewport_id: ViewportId, pos: Pos2) -> bool {
+    ctx.data(|data| data.get_temp::<Rect>(stable_rect_id(viewport_id)))
         .is_some_and(|rect| !rect.contains(pos))
 }
 
@@ -137,8 +139,8 @@ struct HoverTargets {
 }
 
 impl HoverTargets {
-    fn update(&mut self, ctx: &egui::Context, pos: Pos2) {
-        let hits = ctx.hit_test_last_pass(pos);
+    fn update(&mut self, ctx: &egui::Context, viewport_id: ViewportId, pos: Pos2) {
+        let hits = ctx.hit_test_last_pass_for(viewport_id, pos);
         self.contains_pointer.clear();
         self.contains_pointer
             .extend(hits.contains_pointer.iter().map(|widget| widget.id));
@@ -158,16 +160,16 @@ struct HoverCache {
 
 impl HoverCache {
     /// Would the pointer at `pos` highlight other widgets than the last pass did?
-    fn would_change(&mut self, ctx: &egui::Context, pos: Pos2) -> bool {
-        let Some(shown_pos) = ctx.pointer_latest_pos() else {
+    fn would_change(&mut self, ctx: &egui::Context, viewport_id: ViewportId, pos: Pos2) -> bool {
+        let Some(shown_pos) = ctx.input_for(viewport_id, |i| i.pointer.latest_pos()) else {
             return true;
         };
-        let key = (ctx.cumulative_pass_nr(), shown_pos);
+        let key = (ctx.cumulative_pass_nr_for(viewport_id), shown_pos);
         if self.key != Some(key) {
-            self.shown.update(ctx, shown_pos);
+            self.shown.update(ctx, viewport_id, shown_pos);
             self.key = Some(key);
         }
-        self.new.update(ctx, pos);
+        self.new.update(ctx, viewport_id, pos);
         self.new != self.shown
     }
 }
@@ -245,13 +247,23 @@ impl InputPacing {
     /// Call this when a frame takes `events`. Returns how long the frame will be shown.
     pub fn on_frame(&mut self, window: &Window, events: &[egui::Event]) -> Duration {
         let now = Instant::now();
+        self.note_frame(now, events);
+        self.refresh.get(now, || query_refresh_interval(window))
+    }
+
+    fn note_frame(&mut self, now: Instant, events: &[egui::Event]) {
         if events
             .iter()
             .any(|event| matches!(event, egui::Event::MouseWheel { .. }))
         {
             self.wheel.note_repaint(now);
         }
-        self.refresh.get(now, || query_refresh_interval(window))
+        if events
+            .iter()
+            .any(|event| matches!(event, egui::Event::PointerMoved(_)))
+        {
+            self.pointer.note_repaint(now);
+        }
     }
 
     /// Returns whether to repaint now. If a later repaint is needed, this requests it.
@@ -297,9 +309,9 @@ impl InputPacing {
             stats.skipped_coalesced += 1;
             return false;
         }
-        if is_outside_stable_rect(ctx, pointer.new_pos) {
+        if is_outside_stable_rect(ctx, viewport_id, pointer.new_pos) {
             stats.vetoed_by_stable_rect += 1;
-        } else if !self.hover.would_change(ctx, pointer.new_pos) {
+        } else if !self.hover.would_change(ctx, viewport_id, pointer.new_pos) {
             stats.skipped_same_target += 1;
             return false;
         }
@@ -450,17 +462,67 @@ mod tests {
         let blank = pos2(500.0, 500.0);
 
         // Nothing was shown yet.
-        assert!(cache.would_change(&ctx, inside));
+        assert!(cache.would_change(&ctx, ViewportId::ROOT, inside));
 
         pass_with_widget(&ctx, inside, widget);
-        assert!(!cache.would_change(&ctx, pos2(90.0, 10.0)));
-        assert!(cache.would_change(&ctx, blank));
+        assert!(!cache.would_change(&ctx, ViewportId::ROOT, pos2(90.0, 10.0)));
+        assert!(cache.would_change(&ctx, ViewportId::ROOT, blank));
 
         pass_with_widget(&ctx, blank, widget);
-        assert!(!cache.would_change(&ctx, pos2(600.0, 600.0)));
-        assert!(cache.would_change(&ctx, inside));
+        assert!(!cache.would_change(&ctx, ViewportId::ROOT, pos2(600.0, 600.0)));
+        assert!(cache.would_change(&ctx, ViewportId::ROOT, inside));
         // egui already highlights a widget if the pointer is close to it.
-        assert!(cache.would_change(&ctx, pos2(102.0, 10.0)));
+        assert!(cache.would_change(&ctx, ViewportId::ROOT, pos2(102.0, 10.0)));
+    }
+
+    #[test]
+    fn hover_and_stable_rect_are_scoped_per_viewport() {
+        let ctx = egui::Context::default();
+        let child_vp = ViewportId::from_hash_of("secondary_viewport");
+        let root_widget = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 20.0));
+        let child_widget = Rect::from_min_size(pos2(200.0, 200.0), vec2(100.0, 20.0));
+
+        // Run a root pass with a widget at (0..100, 0..20) and a root stable rect.
+        let root_input = egui::RawInput {
+            viewport_id: ViewportId::ROOT,
+            events: vec![egui::Event::PointerMoved(pos2(10.0, 10.0))],
+            ..Default::default()
+        };
+        ctx.run_ui(root_input, |ui| {
+            ui.interact(root_widget, Id::unique("root_w"), egui::Sense::click());
+            set_pointer_stable_rect(ui.ctx(), root_widget);
+        })
+        .drop_without_applying_deltas();
+
+        // Run a child viewport pass with a widget at (200..300, 200..220) and its own stable rect.
+        let mut child_input = egui::RawInput {
+            viewport_id: child_vp,
+            events: vec![egui::Event::PointerMoved(pos2(210.0, 210.0))],
+            ..Default::default()
+        };
+        child_input.viewports.insert(child_vp, Default::default());
+        ctx.run_ui(child_input, |ui| {
+            ui.interact(child_widget, Id::unique("child_w"), egui::Sense::click());
+            set_pointer_stable_rect(ui.ctx(), child_widget);
+        })
+        .drop_without_applying_deltas();
+
+        let mut child_cache = HoverCache::default();
+        assert!(
+            !child_cache.would_change(&ctx, child_vp, pos2(280.0, 210.0)),
+            "moving inside child widget must stay on same target"
+        );
+        assert!(
+            child_cache.would_change(&ctx, child_vp, pos2(10.0, 10.0)),
+            "leaving child widget must report hover change even though root has a widget there"
+        );
+        assert!(!is_outside_stable_rect(&ctx, child_vp, pos2(250.0, 210.0)));
+        assert!(is_outside_stable_rect(&ctx, child_vp, pos2(10.0, 10.0)));
+        assert!(!is_outside_stable_rect(
+            &ctx,
+            ViewportId::ROOT,
+            pos2(10.0, 10.0)
+        ));
     }
 
     #[test]
@@ -468,20 +530,68 @@ mod tests {
         let ctx = egui::Context::default();
         let in_cell = pos2(15.0, 15.0);
         let in_row = pos2(45.0, 15.0);
-        assert!(!is_outside_stable_rect(&ctx, in_cell));
+        assert!(!is_outside_stable_rect(&ctx, ViewportId::ROOT, in_cell));
 
         let row = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 24.0));
         let cell = Rect::from_min_size(Pos2::ZERO, vec2(30.0, 24.0));
         set_pointer_stable_rect(&ctx, row);
-        assert!(!is_outside_stable_rect(&ctx, in_row));
+        assert!(!is_outside_stable_rect(&ctx, ViewportId::ROOT, in_row));
         set_pointer_stable_rect(&ctx, cell);
-        assert!(!is_outside_stable_rect(&ctx, in_cell));
-        assert!(is_outside_stable_rect(&ctx, in_row));
+        assert!(!is_outside_stable_rect(&ctx, ViewportId::ROOT, in_cell));
+        assert!(is_outside_stable_rect(&ctx, ViewportId::ROOT, in_row));
         set_pointer_stable_rect(&ctx, Rect::NOTHING);
-        assert!(is_outside_stable_rect(&ctx, in_cell));
+        assert!(is_outside_stable_rect(&ctx, ViewportId::ROOT, in_cell));
 
         clear_pointer_stable_rect(&ctx);
-        assert!(!is_outside_stable_rect(&ctx, in_cell));
+        assert!(!is_outside_stable_rect(&ctx, ViewportId::ROOT, in_cell));
+    }
+
+    #[test]
+    fn pointer_throttle_paces_after_trailing_frame_runs() {
+        let ctx = egui::Context::default();
+        let widget = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 20.0));
+        pass_with_widget(&ctx, pos2(10.0, 10.0), widget);
+        set_pointer_stable_rect(&ctx, Rect::NOTHING);
+
+        let mut pacing = InputPacing::default();
+        let mut stats = PointerMoveStats::default();
+        let t0 = Instant::now();
+        let move_event = |old_x, new_x| PointerMove {
+            old_pos: Some(pos2(old_x, 10.0)),
+            new_pos: pos2(new_x, 10.0),
+            is_active: false,
+        };
+
+        assert!(pacing.pace_pointer_move(
+            &ctx,
+            ViewportId::ROOT,
+            &move_event(10.0, 20.0),
+            t0,
+            || INTERVAL,
+            &mut stats
+        ));
+        assert!(!pacing.pace_pointer_move(
+            &ctx,
+            ViewportId::ROOT,
+            &move_event(20.0, 30.0),
+            t0 + ms(4),
+            || INTERVAL,
+            &mut stats
+        ));
+
+        // Trailing repaint runs at t0 + 16ms and consumes the queued PointerMoved.
+        pacing.note_frame(t0 + ms(16), &[egui::Event::PointerMoved(pos2(30.0, 10.0))]);
+
+        // A move 1ms after the trailing repaint must be paced, not painted immediately.
+        assert!(!pacing.pace_pointer_move(
+            &ctx,
+            ViewportId::ROOT,
+            &move_event(30.0, 40.0),
+            t0 + ms(17),
+            || INTERVAL,
+            &mut stats
+        ));
+        assert_eq!(stats.trailing_armed, 2);
     }
 
     #[test]
