@@ -242,7 +242,14 @@ pub fn fast_textured_rect(
     if !round_to_pixels.unwrap_or(round_default) {
         return None;
     }
-    if !rect.is_finite() || rect.width() <= 0.0 || rect.height() <= 0.0 {
+    if !rect.is_finite()
+        || rect.width() <= 0.0
+        || rect.height() <= 0.0
+        || rect.min.x < -1.0e6
+        || rect.min.y < -1.0e6
+        || rect.max.x > 1.0e6
+        || rect.max.y > 1.0e6
+    {
         return None;
     }
     if !brush.uv.min.is_finite() || !brush.uv.max.is_finite() {
@@ -253,7 +260,10 @@ pub fn fast_textured_rect(
     let min_y = round_exact(rect.min.y * pixels_per_point);
     let max_x = round_exact(rect.max.x * pixels_per_point);
     let max_y = round_exact(rect.max.y * pixels_per_point);
-    if ![min_x, min_y, max_x, max_y].iter().all(|v| v.is_finite()) {
+    if ![min_x, min_y, max_x, max_y]
+        .iter()
+        .all(|v| v.is_finite() && v.abs() <= 1.0e7)
+    {
         return None;
     }
     if max_x - min_x < 2.0 || max_y - min_y < 2.0 {
@@ -293,7 +303,7 @@ fn wrap_texel(v: i64, size: i64, mode: TextureWrapMode) -> usize {
 #[inline(always)]
 fn blend_texel_white(texel: Color32, dst: &mut u32) {
     let [r, g, b, a] = texel.to_array();
-    if a == 0 {
+    if (r | g | b | a) == 0 {
         return;
     }
     if a == 255 {
@@ -311,7 +321,7 @@ fn blend_texel_white(texel: Color32, dst: &mut u32) {
 #[inline(always)]
 fn blend_texel_tinted(texel: Color32, tint: [f32; 4], dst: &mut u32) {
     let [tr, tg, tb, ta] = texel.to_array();
-    if ta == 0 {
+    if (ta | tr | tg | tb) == 0 {
         return;
     }
     let inv_255 = 1.0 / 255.0;
@@ -321,7 +331,7 @@ fn blend_texel_tinted(texel: Color32, tint: [f32; 4], dst: &mut u32) {
         tint[2] * tb as f32 * inv_255,
         tint[3] * ta as f32 * inv_255,
     ];
-    if src[3] > 0.0 {
+    if src[0] > 0.0 || src[1] > 0.0 || src[2] > 0.0 || src[3] > 0.0 {
         *dst = crate::raster::blend_over(src, *dst);
     }
 }
@@ -425,7 +435,7 @@ pub fn blit_textured_rect(
             let fy = ty - y0_f;
             let y0 = y0_f as i64;
             let row0_idx = wrap_texel(y0, tex_h_i, wrap_mode) * tex.width;
-            let row1_idx = wrap_texel(y0 + 1, tex_h_i, wrap_mode) * tex.width;
+            let row1_idx = wrap_texel(y0.saturating_add(1), tex_h_i, wrap_mode) * tex.width;
             let row0 = &tex.pixels[row0_idx..row0_idx + tex.width];
             let row1 = &tex.pixels[row1_idx..row1_idx + tex.width];
 
@@ -439,12 +449,12 @@ pub fn blit_textured_rect(
                 let x0_f = floor_exact(tx);
                 let fx = tx - x0_f;
                 let x0 = x0_f as i64;
-                let (ix0, ix1) = if x0 >= 0 && x0 + 1 < tex_w_i {
+                let (ix0, ix1) = if x0 >= 0 && x0 < tex_w_i - 1 {
                     (x0 as usize, (x0 + 1) as usize)
                 } else {
                     (
                         wrap_texel(x0, tex_w_i, wrap_mode),
-                        wrap_texel(x0 + 1, tex_w_i, wrap_mode),
+                        wrap_texel(x0.saturating_add(1), tex_w_i, wrap_mode),
                     )
                 };
                 let c00 = row0[ix0];
@@ -554,6 +564,9 @@ pub fn fast_rect_interior_split(
     }
 
     let has_stroke = !stroke.is_empty();
+    if has_stroke && (!stroke.width.is_finite() || stroke.width > 1.0e4) {
+        return None;
+    }
     let has_corners = corner_radius.nw > 0
         || corner_radius.ne > 0
         || corner_radius.sw > 0
@@ -805,7 +818,7 @@ pub(crate) fn div_255_round(v: u32) -> u32 {
 /// matching [`crate::raster::blend_over`]'s rounding bit-for-bit.
 pub(crate) fn blend_uniform_span(span: &mut [u32], color: Color32) {
     let [r, g, b, a] = color.to_array();
-    if a == 0 {
+    if (r | g | b | a) == 0 {
         return;
     }
     if a == 255 {
@@ -865,7 +878,7 @@ pub fn fill(target: &mut Target<'_>, clip: PixelRect, rect: PixelRect, color: Co
         return;
     }
     let [r, g, b, a] = color.to_array();
-    if a == 0 {
+    if (r | g | b | a) == 0 {
         return;
     }
     if a == 255 {
@@ -1056,11 +1069,7 @@ mod tests {
                 blend_uniform_span(&mut buf, color);
                 let src_f = color.to_array().map(f32::from);
                 for (got, &dst) in buf.iter().zip(&dsts) {
-                    let want = if a == 0 {
-                        dst
-                    } else {
-                        crate::raster::blend_over(src_f, dst)
-                    };
+                    let want = crate::raster::blend_over(src_f, dst);
                     assert_eq!(*got, want, "a={a} color={color:?} dst={dst:06x}");
                 }
             }

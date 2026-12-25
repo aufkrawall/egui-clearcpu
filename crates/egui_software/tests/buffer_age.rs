@@ -153,6 +153,22 @@ fn a_three_buffer_ring_presents_exact_frames() {
     run_ring(3, 12, true);
 }
 
+/// Regression test: a ring at the exact `MAX_BUFFER_AGE` boundary must keep all
+/// `MAX_BUFFER_AGE - 1` prior deltas intact while combining them for the current frame.
+#[test]
+fn a_max_buffer_age_ring_presents_exact_frames() {
+    let ring = usize::from(egui_software::MAX_BUFFER_AGE);
+    let painted = run_ring(ring, 14, true);
+    assert!(
+        painted
+            .iter()
+            .any(|&(age, dirty, total)| age == egui_software::MAX_BUFFER_AGE && dirty < total),
+        "expected incremental age-{} repaints: {painted:?}",
+        egui_software::MAX_BUFFER_AGE
+    );
+    run_ring(ring, 14, false);
+}
+
 /// An unchanged frame that is not presented ages no buffer; taking it off the record
 /// keeps the next frames exact.
 #[test]

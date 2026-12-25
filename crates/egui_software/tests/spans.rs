@@ -631,3 +631,111 @@ fn clear_elision_matches_full_clear_for_multi_panel_layouts() {
         assert_eq!(dmg_buf, ref_buf, "layout {idx} diverged");
     }
 }
+
+/// Additive premultiplied colors (`a == 0`, non-zero RGB) must add to the destination
+/// identically through uniform triangles and textured rects instead of being skipped.
+#[test]
+fn additive_colors_and_texels_blend_identically() {
+    use epaint::{Brush, textures::TextureFilter};
+    use std::sync::Arc;
+
+    let bg = filled(0.0, 0.0, 96.0, 72.0, Color32::from_rgb(0x20, 0x30, 0x40));
+    let additive_rect = filled(
+        12.0,
+        12.0,
+        60.0,
+        48.0,
+        Color32::from_rgb_additive(64, 96, 128),
+    );
+    assert_identical(&[bg.clone(), additive_rect], 1.0, "additive uniform rect");
+
+    let atlas = ImageDelta::full(
+        ColorImage::new([1, 1], vec![Color32::WHITE]),
+        TextureOptions::NEAREST,
+    );
+    let tex_id = TextureId::Managed(1);
+    let tex_delta = ImageDelta::full(
+        ColorImage::new(
+            [16, 16],
+            vec![Color32::from_rgb_additive(40, 80, 120); 16 * 16],
+        ),
+        TextureOptions {
+            magnification: TextureFilter::Nearest,
+            minification: TextureFilter::Nearest,
+            ..Default::default()
+        },
+    );
+    let mut textured = RectShape::filled(
+        Rect::from_min_max(pos2(10.0, 10.0), pos2(26.0, 26.0)),
+        CornerRadius::ZERO,
+        Color32::WHITE,
+    );
+    textured.brush = Some(Arc::new(Brush {
+        fill_texture_id: tex_id,
+        uv: Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+    }));
+    let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(W as f32, H as f32));
+    let clipped = vec![
+        ClippedShape::new(clip, bg),
+        ClippedShape::new(clip, Shape::Rect(textured)),
+    ];
+    let c = ctx(1.0);
+    let mut fast_buf = vec![0u32; (W * H) as usize];
+    let mut slow_buf = vec![0u32; (W * H) as usize];
+    {
+        let mut painter = Painter::new();
+        painter.set_texture(TextureId::Managed(0), &atlas);
+        painter.set_texture(tex_id, &tex_delta);
+        let mut target = Target::new(&mut fast_buf, W, H).expect("target");
+        Painter::clear(&mut target, BG);
+        painter.paint_shapes(&mut target, &c, clipped.clone());
+    }
+    {
+        let mut painter = Painter::new();
+        painter.set_texture(TextureId::Managed(0), &atlas);
+        painter.set_texture(tex_id, &tex_delta);
+        let mut target = Target::new(&mut slow_buf, W, H).expect("target");
+        Painter::clear(&mut target, BG);
+        let prims =
+            epaint::Tessellator::new(1.0, c.options, [1, 1], vec![]).tessellate_shapes(clipped);
+        painter.paint(&mut target, 1.0, &prims);
+    }
+    assert_eq!(fast_buf, slow_buf, "additive textured rect diverged");
+    // Confirm the additive texels actually brightened the interior (not both no-ops).
+    assert_eq!(fast_buf[14 * W as usize + 14], 0x0048_80b8);
+}
+
+/// Oversized textured rects must fall back cleanly without `i32` width/offset overflow.
+#[test]
+fn oversized_textured_rect_does_not_overflow() {
+    use epaint::Brush;
+    use std::sync::Arc;
+
+    let atlas = ImageDelta::full(
+        ColorImage::new([1, 1], vec![Color32::WHITE]),
+        TextureOptions::NEAREST,
+    );
+    let tex_id = TextureId::Managed(1);
+    let tex_delta = ImageDelta::full(
+        ColorImage::new([4, 4], vec![Color32::from_rgb(0x40, 0x80, 0xc0); 16]),
+        TextureOptions::LINEAR,
+    );
+    let mut big = RectShape::filled(
+        Rect::from_min_max(pos2(-1.0e9, -1.0e9), pos2(1.0e9, 1.0e9)),
+        CornerRadius::ZERO,
+        Color32::WHITE,
+    );
+    big.brush = Some(Arc::new(Brush {
+        fill_texture_id: tex_id,
+        uv: Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+    }));
+    let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(W as f32, H as f32));
+    let clipped = vec![ClippedShape::new(clip, Shape::Rect(big))];
+    let mut painter = Painter::new();
+    painter.set_texture(TextureId::Managed(0), &atlas);
+    painter.set_texture(tex_id, &tex_delta);
+    let mut buf = vec![0u32; (W * H) as usize];
+    let mut target = Target::new(&mut buf, W, H).expect("target");
+    Painter::clear(&mut target, BG);
+    painter.paint_shapes(&mut target, &ctx(1.0), clipped);
+}

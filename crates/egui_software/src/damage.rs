@@ -261,13 +261,11 @@ impl DamageTracker {
             count
         };
 
-        // Recycle a bitset slot for this frame's own delta (before ORing in older frames).
+        // Grab a reusable slot for this frame's own delta without evicting from
+        // `self.history` yet: `buffer_age == MAX_BUFFER_AGE` still needs all
+        // `max_history` existing entries during the OR pass below.
         let max_history = usize::from(MAX_BUFFER_AGE - 1);
-        let mut entry = if self.history.len() >= max_history {
-            self.history.pop_back().unwrap_or_default()
-        } else {
-            self.history_pool.pop().unwrap_or_default()
-        };
+        let mut entry = self.history_pool.pop().unwrap_or_default();
         entry.clear();
         entry.extend_from_slice(&self.dirty_bits);
 
@@ -287,6 +285,11 @@ impl DamageTracker {
         // One entry per planned frame; a frame the caller does not present takes its
         // entry back (`forget_last_frame`), so the record always counts presents.
         self.history.push_front(entry);
+        while self.history.len() > max_history {
+            if let Some(old) = self.history.pop_back() {
+                self.history_pool.push(old);
+            }
+        }
 
         let dirty_rects = if dirty_tiles == 0 {
             Vec::new()
@@ -339,6 +342,10 @@ impl DamageTracker {
 /// Maximum disjoint rectangles a frame repaints before greedy minimum-waste merging.
 const MAX_DIRTY_RECTS: usize = 12;
 
+/// Above this many raw tile strips, greedy pairwise coalescing (`O(n^3)` worst case)
+/// costs more than collapsing straight to the bounding box.
+const MAX_PAIRWISE_RECTS: usize = 64;
+
 /// Merge two rectangles `rects[i]` and `rects[j]` (`i < j`) into their bounding box and
 /// absorb any other rectangle that overlaps the union, preserving strict disjointness.
 fn merge_pair_disjoint(rects: &mut Vec<PixelRect>, i: usize, j: usize) {
@@ -377,7 +384,7 @@ fn coalesce_dirty_rects(mut rects: Vec<PixelRect>, dirty_tiles: usize) -> Vec<Pi
     let tile_area = i64::from(TILE_SIZE) * i64::from(TILE_SIZE);
     let dirty_area = dirty_tiles as i64 * tile_area;
     let bbox_area = bbox.area();
-    if dirty_area * 4 >= bbox_area * 3 {
+    if rects.len() > MAX_PAIRWISE_RECTS || dirty_area * 4 >= bbox_area * 3 {
         return vec![bbox];
     }
 
@@ -1517,5 +1524,28 @@ mod tests {
             "expected separated islands, got area {total_area} vs bbox {}",
             bbox.area()
         );
+    }
+
+    #[test]
+    fn coalesce_caps_scattered_checkerboard_without_cubic_blowup() {
+        // 16x10 checkerboard: 80 disjoint single-tile rects (< 75% bbox area),
+        // exceeding MAX_PAIRWISE_RECTS and collapsing directly to bbox.
+        let mut rects = Vec::new();
+        for ty in 0..10 {
+            for tx in 0..16 {
+                if (tx + ty) % 2 == 0 {
+                    rects.push(PixelRect {
+                        min_x: tx * TILE_SIZE as i32,
+                        min_y: ty * TILE_SIZE as i32,
+                        max_x: (tx + 1) * TILE_SIZE as i32,
+                        max_y: (ty + 1) * TILE_SIZE as i32,
+                    });
+                }
+            }
+        }
+        assert!(rects.len() > MAX_PAIRWISE_RECTS);
+        let bbox = rects.iter().skip(1).fold(rects[0], |a, &b| a.union(b));
+        let out = coalesce_dirty_rects(rects, 80);
+        assert_eq!(out, vec![bbox]);
     }
 }

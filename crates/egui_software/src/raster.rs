@@ -287,13 +287,13 @@ fn triangle_impl(
                             direct.correct_gray(straight().0, texel)
                         };
                         let t = texel.to_array();
-                        if t[3] > 0
+                        if (t[0] | t[1] | t[2] | t[3]) != 0
                             && let Some(dst) = row.get_mut(x)
                         {
                             for i in 0..4 {
                                 src[i] = src[i] * t[i] as f32 * (1.0 / 255.0);
                             }
-                            if src[3] > 0.0 {
+                            if src[0] > 0.0 || src[1] > 0.0 || src[2] > 0.0 || src[3] > 0.0 {
                                 *dst = blend_over(src, *dst);
                             }
                         }
@@ -338,7 +338,7 @@ fn triangle_impl(
             let l2 = 1.0 - l0 - l1;
 
             let src = shade(&v, l0, l1, l2, texture);
-            if src[3] > 0.0
+            if (src[0] > 0.0 || src[1] > 0.0 || src[2] > 0.0 || src[3] > 0.0)
                 && let Some(dst) = row.get_mut(x)
             {
                 *dst = blend_over(src, *dst);
