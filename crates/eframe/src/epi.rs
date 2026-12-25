@@ -605,11 +605,7 @@ impl Default for NativeOptions {
 #[cfg(target_arch = "wasm32")]
 pub struct WebOptions {
     /// What rendering backend to use.
-    #[cfg(any(
-        feature = "glow",
-        feature = "wgpu_no_default_features",
-        feature = "software"
-    ))]
+    #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
     pub renderer: Renderer,
 
     /// Sets the number of bits in the depth buffer.
@@ -664,11 +660,7 @@ pub struct WebOptions {
 impl Default for WebOptions {
     fn default() -> Self {
         Self {
-            #[cfg(any(
-                feature = "glow",
-                feature = "wgpu_no_default_features",
-                feature = "software"
-            ))]
+            #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
             renderer: Renderer::default(),
 
             depth_buffer: 0,
@@ -719,7 +711,7 @@ pub enum WebGlContextOption {
 #[cfg(any(
     feature = "glow",
     feature = "wgpu_no_default_features",
-    feature = "software"
+    all(feature = "software", not(target_arch = "wasm32"))
 ))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
@@ -729,7 +721,7 @@ pub enum Renderer {
     ///
     /// No GPU, no driver, no shader compiler. Always able to draw sub-pixel (`ClearType`)
     /// text; the wgpu backend needs a device with dual-source blending for that.
-    #[cfg(feature = "software")]
+    #[cfg(all(feature = "software", not(target_arch = "wasm32")))]
     Software,
 
     /// Use [`egui_glow`] renderer for [`glow`](https://github.com/grovesNL/glow).
@@ -744,13 +736,13 @@ pub enum Renderer {
 #[cfg(any(
     feature = "glow",
     feature = "wgpu_no_default_features",
-    feature = "software"
+    all(feature = "software", not(target_arch = "wasm32"))
 ))]
 impl Default for Renderer {
     fn default() -> Self {
         #[cfg(not(feature = "glow"))]
         #[cfg(not(feature = "wgpu_no_default_features"))]
-        #[cfg(not(feature = "software"))]
+        #[cfg(not(all(feature = "software", not(target_arch = "wasm32"))))]
         compile_error!(
             "eframe: you must enable at least one of the rendering backend features: 'glow', 'wgpu' or 'software'"
         );
@@ -760,7 +752,7 @@ impl Default for Renderer {
         // stays opt-in, chosen explicitly through `NativeOptions::renderer`.
         #[cfg(not(feature = "glow"))]
         #[cfg(not(feature = "wgpu_no_default_features"))]
-        #[cfg(feature = "software")]
+        #[cfg(all(feature = "software", not(target_arch = "wasm32")))]
         return Self::Software;
 
         #[cfg(feature = "glow")]
@@ -782,12 +774,12 @@ impl Default for Renderer {
 #[cfg(any(
     feature = "glow",
     feature = "wgpu_no_default_features",
-    feature = "software"
+    all(feature = "software", not(target_arch = "wasm32"))
 ))]
 impl core::fmt::Display for Renderer {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            #[cfg(feature = "software")]
+            #[cfg(all(feature = "software", not(target_arch = "wasm32")))]
             Self::Software => "software".fmt(f),
 
             #[cfg(feature = "glow")]
@@ -802,14 +794,14 @@ impl core::fmt::Display for Renderer {
 #[cfg(any(
     feature = "glow",
     feature = "wgpu_no_default_features",
-    feature = "software"
+    all(feature = "software", not(target_arch = "wasm32"))
 ))]
 impl core::str::FromStr for Renderer {
     type Err = String;
 
     fn from_str(name: &str) -> Result<Self, String> {
         match name.to_lowercase().as_str() {
-            #[cfg(feature = "software")]
+            #[cfg(all(feature = "software", not(target_arch = "wasm32")))]
             "software" => Ok(Self::Software),
 
             #[cfg(feature = "glow")]

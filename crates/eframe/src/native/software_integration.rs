@@ -482,9 +482,11 @@ mod platform_surface {
     }
 
     /// One frame's pixels: the surface's DIB, borrowed for the frame. The
-    /// other platform's `FrameBuffer` owns its buffer instead, so this is the
-    /// same shape to the shared paint path.
+    /// other platform's `FrameBuffer` owns its `softbuffer::Buffer` and presents
+    /// itself directly, so both platforms share the exact same consume-on-present
+    /// contract.
     pub(super) struct FrameBuffer<'a> {
+        hwnd: HWND,
         buffer: &'a mut Win32Buffer,
     }
 
@@ -500,6 +502,88 @@ mod platform_surface {
 
         pub(super) fn pixels_mut(&mut self) -> &mut [u32] {
             self.buffer.pixels_mut()
+        }
+
+        /// Blit `rects` from the DIB buffer to the window DC, checking `BitBlt`'s return value
+        /// and validating only regions that actually succeeded.
+        pub(super) fn present_rects(
+            self,
+            rects: &[egui_software::PixelRect],
+            validate_full: bool,
+        ) -> Result<(), String> {
+            // Acquire a fresh DC per present rather than holding a common DC across frames or
+            // display-mode changes.
+            // SAFETY: `self.hwnd` is valid on this thread.
+            let window_dc = unsafe { Gdi::GetDC(self.hwnd) };
+            if window_dc.is_null() {
+                self.buffer.presented = false;
+                return Err(format!(
+                    "GetDC returned null during present: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+
+            let max_w = i32::try_from(self.buffer.width).unwrap_or(i32::MAX);
+            let max_h = i32::try_from(self.buffer.height).unwrap_or(i32::MAX);
+            for rect in rects.iter().copied() {
+                let min_x = rect.min_x.clamp(0, max_w);
+                let min_y = rect.min_y.clamp(0, max_h);
+                let max_x = rect.max_x.clamp(0, max_w);
+                let max_y = rect.max_y.clamp(0, max_h);
+                let width = max_x - min_x;
+                let height = max_y - min_y;
+                if width <= 0 || height <= 0 {
+                    continue;
+                }
+                // SAFETY: `window_dc` and `self.buffer.dc` are valid DCs and the rectangle is
+                // clamped to the allocated DIB dimensions.
+                let ok = unsafe {
+                    Gdi::BitBlt(
+                        window_dc,
+                        min_x,
+                        min_y,
+                        width,
+                        height,
+                        self.buffer.dc,
+                        min_x,
+                        min_y,
+                        Gdi::SRCCOPY,
+                    )
+                };
+                if ok == 0 {
+                    let err = std::io::Error::last_os_error();
+                    // SAFETY: Always release the common window DC before returning.
+                    unsafe {
+                        Gdi::ReleaseDC(self.hwnd, window_dc);
+                    }
+                    self.buffer.presented = false;
+                    return Err(format!(
+                        "BitBlt({min_x},{min_y} {width}x{height}) failed: {err}"
+                    ));
+                }
+                if !validate_full {
+                    let valid = RECT {
+                        left: min_x,
+                        top: min_y,
+                        right: max_x,
+                        bottom: max_y,
+                    };
+                    // SAFETY: Validates only the rectangle whose pixels were just blitted.
+                    unsafe {
+                        Gdi::ValidateRect(self.hwnd, &raw const valid);
+                    }
+                }
+            }
+
+            // SAFETY: Release the common window DC.
+            unsafe {
+                Gdi::ReleaseDC(self.hwnd, window_dc);
+                if validate_full {
+                    Gdi::ValidateRect(self.hwnd, ptr::null());
+                }
+            }
+            self.buffer.presented = true;
+            Ok(())
         }
     }
 
@@ -560,7 +644,10 @@ mod platform_surface {
                 .buffer
                 .as_mut()
                 .ok_or_else(|| "surface buffer not allocated".to_owned())?;
-            Ok(FrameBuffer { buffer })
+            Ok(FrameBuffer {
+                hwnd: self.hwnd,
+                buffer,
+            })
         }
 
         /// Query the OS update region (`GetUpdateRect`) before `DefWindowProcW` validates it.
@@ -583,91 +670,6 @@ mod platform_surface {
             } else {
                 None
             }
-        }
-
-        /// Blit `rects` from the DIB buffer to the window DC, checking `BitBlt`'s return value
-        /// and validating only regions that actually succeeded.
-        pub(super) fn present_rects(
-            &mut self,
-            rects: &[egui_software::PixelRect],
-            validate_full: bool,
-        ) -> Result<(), String> {
-            let Some(buffer) = self.buffer.as_mut() else {
-                return Err("surface buffer not allocated".to_owned());
-            };
-            // Acquire a fresh DC per present rather than holding a common DC across frames or
-            // display-mode changes.
-            // SAFETY: `self.hwnd` is valid on this thread.
-            let window_dc = unsafe { Gdi::GetDC(self.hwnd) };
-            if window_dc.is_null() {
-                buffer.presented = false;
-                return Err(format!(
-                    "GetDC returned null during present: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-
-            let max_w = i32::try_from(buffer.width).unwrap_or(i32::MAX);
-            let max_h = i32::try_from(buffer.height).unwrap_or(i32::MAX);
-            for rect in rects.iter().copied() {
-                let min_x = rect.min_x.clamp(0, max_w);
-                let min_y = rect.min_y.clamp(0, max_h);
-                let max_x = rect.max_x.clamp(0, max_w);
-                let max_y = rect.max_y.clamp(0, max_h);
-                let width = max_x - min_x;
-                let height = max_y - min_y;
-                if width <= 0 || height <= 0 {
-                    continue;
-                }
-                // SAFETY: `window_dc` and `buffer.dc` are valid DCs and the rectangle is clamped
-                // to the allocated DIB dimensions.
-                let ok = unsafe {
-                    Gdi::BitBlt(
-                        window_dc,
-                        min_x,
-                        min_y,
-                        width,
-                        height,
-                        buffer.dc,
-                        min_x,
-                        min_y,
-                        Gdi::SRCCOPY,
-                    )
-                };
-                if ok == 0 {
-                    let err = std::io::Error::last_os_error();
-                    // SAFETY: Always release the common window DC before returning.
-                    unsafe {
-                        Gdi::ReleaseDC(self.hwnd, window_dc);
-                    }
-                    buffer.presented = false;
-                    return Err(format!(
-                        "BitBlt({min_x},{min_y} {width}x{height}) failed: {err}"
-                    ));
-                }
-                if !validate_full {
-                    let valid = RECT {
-                        left: min_x,
-                        top: min_y,
-                        right: max_x,
-                        bottom: max_y,
-                    };
-                    // SAFETY: Validates only the rectangle whose pixels were just blitted.
-                    unsafe {
-                        Gdi::ValidateRect(self.hwnd, &raw const valid);
-                    }
-                }
-            }
-
-            // SAFETY: Release the common window DC.
-            unsafe {
-                Gdi::ReleaseDC(self.hwnd, window_dc);
-                if validate_full {
-                    Gdi::ValidateRect(self.hwnd, ptr::null());
-                }
-            }
-            buffer.presented = true;
-            Ok(())
         }
     }
 
@@ -707,7 +709,10 @@ mod platform_surface {
                     "contents of another size must be repainted"
                 );
 
-                let mut frame = FrameBuffer { buffer };
+                let mut frame = FrameBuffer {
+                    hwnd: ptr::null_mut(),
+                    buffer,
+                };
                 let stride = frame.stride();
                 let mut target =
                     egui_software::Target::with_stride(frame.pixels_mut(), width, height, stride)
@@ -777,6 +782,40 @@ mod platform_surface {
         pub(super) fn pixels_mut(&mut self) -> &mut [u32] {
             &mut self.buffer
         }
+
+        /// Present this exact painted buffer so backends like macOS CoreGraphics (whose
+        /// `surface.buffer_mut()` allocates a fresh zeroed buffer on every call) never
+        /// discard painted pixels before presentation.
+        pub(super) fn present_rects(
+            self,
+            rects: &[egui_software::PixelRect],
+            validate_full: bool,
+        ) -> Result<(), String> {
+            let presented = if validate_full {
+                self.buffer.present()
+            } else {
+                let sb_rects: Vec<softbuffer::Rect> = rects
+                    .iter()
+                    .filter_map(|r| {
+                        let w = NonZeroU32::new(u32::try_from(r.width()).ok()?)?;
+                        let h = NonZeroU32::new(u32::try_from(r.height()).ok()?)?;
+                        Some(softbuffer::Rect {
+                            x: u32::try_from(r.min_x).ok()?,
+                            y: u32::try_from(r.min_y).ok()?,
+                            width: w,
+                            height: h,
+                        })
+                    })
+                    .collect();
+                if sb_rects.is_empty() {
+                    self.buffer.present()
+                } else {
+                    self.buffer.present_with_damage(&sb_rects)
+                }
+            };
+            presented.map_err(|err| format!("softbuffer present: {err}"))?;
+            Ok(())
+        }
     }
 
     pub(super) struct SurfaceState {
@@ -832,41 +871,6 @@ mod platform_surface {
             // themselves (`present_with_damage`), so there is no OS-side
             // update region to merge in.
             None
-        }
-
-        pub(super) fn present_rects(
-            &mut self,
-            rects: &[egui_software::PixelRect],
-            validate_full: bool,
-        ) -> Result<(), String> {
-            let buffer = self
-                .surface
-                .buffer_mut()
-                .map_err(|err| format!("softbuffer buffer: {err}"))?;
-            let presented = if validate_full {
-                buffer.present()
-            } else {
-                let sb_rects: Vec<softbuffer::Rect> = rects
-                    .iter()
-                    .filter_map(|r| {
-                        let w = NonZeroU32::new(u32::try_from(r.width()).ok()?)?;
-                        let h = NonZeroU32::new(u32::try_from(r.height()).ok()?)?;
-                        Some(softbuffer::Rect {
-                            x: u32::try_from(r.min_x).ok()?,
-                            y: u32::try_from(r.min_y).ok()?,
-                            width: w,
-                            height: h,
-                        })
-                    })
-                    .collect();
-                if sb_rects.is_empty() {
-                    buffer.present()
-                } else {
-                    buffer.present_with_damage(&sb_rects)
-                }
-            };
-            presented.map_err(|err| format!("softbuffer present: {err}"))?;
-            Ok(())
         }
     }
 }
@@ -1209,8 +1213,9 @@ impl SoftwareWinitRunning<'_> {
         // knows to release background telemetry providers and stretch its tick) and
         // avoids laying out into a 0x0 minimized viewport. If `logic` issues a
         // viewport command that reveals/unminimizes the window (e.g. tray restore
-        // or Ctrl+Shift+Esc), we process those commands and immediately fall through
-        // to paint and present the restored frame in this same turn.
+        // or Ctrl+Shift+Esc), we process those commands and return `RepaintNext`
+        // so the next tick runs the full UI+paint pass without invoking `App::logic`
+        // twice in one turn.
         //
         // `PassMode::LogicOnly` never paints: the window waits for a redraw that the
         // compositor withholds.
@@ -1234,8 +1239,11 @@ impl SoftwareWinitRunning<'_> {
                 .integration
                 .update_logic_only(self.app.as_mut(), raw_input);
 
-            self.egui_winit
-                .handle_platform_output(&self.window, platform_output);
+            self.egui_winit.handle_platform_output_with_event_loop(
+                &self.window,
+                event_loop,
+                platform_output,
+            );
 
             if let Some(commands) = viewport_commands.get(&ViewportId::ROOT) {
                 let mut actions_requested: Vec<ActionRequested> = Vec::new();
@@ -1254,25 +1262,23 @@ impl SoftwareWinitRunning<'_> {
                 || self.info.occluded == Some(true);
             let now_size = self.window.inner_size();
             let offscreen = now_hidden || now_size.width == 0 || now_size.height == 0;
-            if logic_only || offscreen {
-                if offscreen {
-                    self.sync_hidden_residency(false);
-                }
-                sleep_if_invisible_or_minimized(Some(&self.window));
-                self.integration
-                    .maybe_autosave(self.app.as_mut(), Some(&self.window));
-                if self.integration.should_close() {
-                    return Ok(EventResult::CloseRequested);
-                }
-                return Ok(EventResult::Wait);
+            if offscreen {
+                self.sync_hidden_residency(false);
             }
-
-            egui_winit::update_viewport_info(
-                &mut self.info,
-                &self.integration.egui_ctx,
-                &self.window,
-                false,
-            );
+            if logic_only || offscreen {
+                sleep_if_invisible_or_minimized(Some(&self.window));
+            }
+            self.integration
+                .maybe_autosave(self.app.as_mut(), Some(&self.window));
+            if self.integration.should_close() {
+                return Ok(EventResult::CloseRequested);
+            }
+            if !logic_only && !offscreen {
+                // `App::logic` revealed or unminimized the window; schedule the UI+paint
+                // pass instead of falling through and running `App::logic` twice in one turn.
+                return Ok(EventResult::RepaintNext(self.window.id()));
+            }
+            return Ok(EventResult::Wait);
         }
 
         let mut raw_input = self.egui_winit.take_egui_input(&self.window);
@@ -1320,8 +1326,11 @@ impl SoftwareWinitRunning<'_> {
             );
         }
 
-        self.egui_winit
-            .handle_platform_output(&self.window, platform_output);
+        self.egui_winit.handle_platform_output_with_event_loop(
+            &self.window,
+            event_loop,
+            platform_output,
+        );
 
         // Process viewport commands BEFORE painting if they reveal or unminimize the
         // window, so the present below lands directly onto the visible window surface.
@@ -1382,6 +1391,7 @@ impl SoftwareWinitRunning<'_> {
                 }
             }
 
+            let mut paint_or_present_failed = false;
             if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
             {
                 let mut surface_slot = self.surface.borrow_mut();
@@ -1390,6 +1400,7 @@ impl SoftwareWinitRunning<'_> {
                         Ok(fresh) => *surface_slot = Some(fresh),
                         Err(err) => {
                             log::warn!("software renderer surface recreate failed: {err}");
+                            paint_or_present_failed = true;
                             self.presented_while_visible = false;
                             self.integration
                                 .egui_ctx
@@ -1401,12 +1412,13 @@ impl SoftwareWinitRunning<'_> {
                     let os_dirty = if hidden { None } else { state.os_update_rect() };
                     if let Err(err) = state.resize(w, h) {
                         log::warn!("software renderer resize({w}x{h}) failed: {err}");
+                        paint_or_present_failed = true;
                         self.presented_while_visible = false;
                         self.integration
                             .egui_ctx
                             .request_repaint_after(core::time::Duration::from_millis(50));
                     } else {
-                        let paint_outcome = match state.buffer_mut() {
+                        match state.buffer_mut() {
                             Ok(mut buffer) => {
                                 let buffer_age = buffer.age();
                                 let force_full = should_force_full_paint(
@@ -1429,115 +1441,133 @@ impl SoftwareWinitRunning<'_> {
                                         byte(clear[1]),
                                         byte(clear[2]),
                                     );
-                                    self.painter.paint_shapes_damaged_aged(
+                                    Some(self.painter.paint_shapes_damaged_aged(
                                         &mut target,
                                         &shape_ctx,
                                         shapes,
                                         clear_color,
                                         force_full,
                                         buffer_age,
-                                    )
+                                    ))
                                 } else {
-                                    egui_software::DamageStats::default()
+                                    None
                                 };
-                                let paint_ns = paint_start.elapsed().as_nanos() as u64;
-                                SOFTWARE_FRAME_STATS
-                                    .paint_ns_sum
-                                    .fetch_add(paint_ns, Ordering::Relaxed);
-                                update_max(&SOFTWARE_FRAME_STATS.paint_ns_max, paint_ns);
-                                SOFTWARE_FRAME_STATS
-                                    .dirty_tiles
-                                    .fetch_add(damage.dirty_tiles as u64, Ordering::Relaxed);
-                                SOFTWARE_FRAME_STATS
-                                    .total_tiles
-                                    .fetch_add(damage.total_tiles as u64, Ordering::Relaxed);
-                                Some((damage, force_full))
+                                if let Some(damage) = damage {
+                                    let paint_ns = paint_start.elapsed().as_nanos() as u64;
+                                    SOFTWARE_FRAME_STATS
+                                        .paint_ns_sum
+                                        .fetch_add(paint_ns, Ordering::Relaxed);
+                                    update_max(&SOFTWARE_FRAME_STATS.paint_ns_max, paint_ns);
+                                    SOFTWARE_FRAME_STATS
+                                        .dirty_tiles
+                                        .fetch_add(damage.dirty_tiles as u64, Ordering::Relaxed);
+                                    SOFTWARE_FRAME_STATS
+                                        .total_tiles
+                                        .fetch_add(damage.total_tiles as u64, Ordering::Relaxed);
+
+                                    let (mut present_rects, full_screen) = rects_to_present(
+                                        &damage.dirty_rects,
+                                        os_dirty,
+                                        size.width,
+                                        size.height,
+                                    );
+                                    if present_rects.is_empty()
+                                        && !hidden
+                                        && is_wayland(&self.window)
+                                    {
+                                        // Wayland paces redraws by the frame callback that only a
+                                        // commit earns, so an unchanged frame that skipped its present
+                                        // left nothing to wait on: a repaint request that changes no
+                                        // pixel (a tooltip timer, an animation at rest) spun the loop.
+                                        // The back buffer already holds this frame -- nothing changed
+                                        // since its own -- so commit it with a token damage rect.
+                                        SOFTWARE_FRAME_STATS
+                                            .skipped_damage
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        present_rects.push(egui_software::PixelRect {
+                                            min_x: 0,
+                                            min_y: 0,
+                                            max_x: 1,
+                                            max_y: 1,
+                                        });
+                                    }
+                                    if present_rects.is_empty() {
+                                        SOFTWARE_FRAME_STATS
+                                            .skipped_damage
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        // No present, so no buffer aged: the painter's record of
+                                        // per-present changes must not count this frame.
+                                        self.painter.forget_unpresented_frame();
+                                        self.has_presented_once = true;
+                                    } else {
+                                        let present_start = Instant::now();
+                                        // CLEARCPU: announce the present so winit can
+                                        // throttle the next redraw to the compositor's
+                                        // frame callback (Wayland). Without it every input
+                                        // event of a scroll or scrollbar drag repainted the
+                                        // whole window at the event rate, not the display
+                                        // rate — a full core on a 1000 Hz mouse. The GPU
+                                        // backends already do this in `egui-wgpu`.
+                                        self.window.pre_present_notify();
+                                        match buffer.present_rects(&present_rects, full_screen) {
+                                            Ok(()) => {
+                                                self.has_presented_once = true;
+                                                if !self.logged_first_frame {
+                                                    self.logged_first_frame = true;
+                                                    log::info!(
+                                                        "software renderer: first frame {}x{} px, sub-pixel text {:?}",
+                                                        size.width,
+                                                        size.height,
+                                                        subpixel
+                                                    );
+                                                }
+                                                let present_ns =
+                                                    present_start.elapsed().as_nanos() as u64;
+                                                SOFTWARE_FRAME_STATS
+                                                    .present_ns_sum
+                                                    .fetch_add(present_ns, Ordering::Relaxed);
+                                                update_max(
+                                                    &SOFTWARE_FRAME_STATS.present_ns_max,
+                                                    present_ns,
+                                                );
+                                                if !hidden && (full_screen || force_full) {
+                                                    self.presented_while_visible = true;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                log::warn!(
+                                                    "software renderer present failed: {err}"
+                                                );
+                                                paint_or_present_failed = true;
+                                                self.painter.forget_unpresented_frame();
+                                                self.presented_while_visible = false;
+                                                self.integration.egui_ctx.request_repaint_after(
+                                                    core::time::Duration::from_millis(50),
+                                                );
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    log::warn!(
+                                        "software renderer buffer too small for {}x{} (stride {})",
+                                        size.width,
+                                        size.height,
+                                        stride
+                                    );
+                                    paint_or_present_failed = true;
+                                    self.presented_while_visible = false;
+                                    self.integration.egui_ctx.request_repaint_after(
+                                        core::time::Duration::from_millis(50),
+                                    );
+                                }
                             }
                             Err(err) => {
                                 log::warn!("software renderer buffer access failed: {err}");
+                                paint_or_present_failed = true;
                                 self.presented_while_visible = false;
                                 self.integration
                                     .egui_ctx
                                     .request_repaint_after(core::time::Duration::from_millis(50));
-                                None
-                            }
-                        };
-
-                        if let Some((damage, force_full)) = paint_outcome {
-                            self.has_presented_once = true;
-                            if !self.logged_first_frame {
-                                self.logged_first_frame = true;
-                                log::info!(
-                                    "software renderer: first frame {}x{} px, sub-pixel text {:?}",
-                                    size.width,
-                                    size.height,
-                                    subpixel
-                                );
-                            }
-
-                            let (mut present_rects, full_screen) = rects_to_present(
-                                &damage.dirty_rects,
-                                os_dirty,
-                                size.width,
-                                size.height,
-                            );
-                            if present_rects.is_empty() && !hidden && is_wayland(&self.window) {
-                                // Wayland paces redraws by the frame callback that only a
-                                // commit earns, so an unchanged frame that skipped its present
-                                // left nothing to wait on: a repaint request that changes no
-                                // pixel (a tooltip timer, an animation at rest) spun the loop.
-                                // The back buffer already holds this frame -- nothing changed
-                                // since its own -- so commit it with a token damage rect.
-                                SOFTWARE_FRAME_STATS
-                                    .skipped_damage
-                                    .fetch_add(1, Ordering::Relaxed);
-                                present_rects.push(egui_software::PixelRect {
-                                    min_x: 0,
-                                    min_y: 0,
-                                    max_x: 1,
-                                    max_y: 1,
-                                });
-                            }
-                            if present_rects.is_empty() {
-                                SOFTWARE_FRAME_STATS
-                                    .skipped_damage
-                                    .fetch_add(1, Ordering::Relaxed);
-                                // No present, so no buffer aged: the painter's record of
-                                // per-present changes must not count this frame.
-                                self.painter.forget_unpresented_frame();
-                            } else {
-                                let present_start = Instant::now();
-                                // CLEARCPU: announce the present so winit can
-                                // throttle the next redraw to the compositor's
-                                // frame callback (Wayland). Without it every input
-                                // event of a scroll or scrollbar drag repainted the
-                                // whole window at the event rate, not the display
-                                // rate — a full core on a 1000 Hz mouse. The GPU
-                                // backends already do this in `egui-wgpu`.
-                                self.window.pre_present_notify();
-                                match state.present_rects(&present_rects, full_screen) {
-                                    Ok(()) => {
-                                        let present_ns = present_start.elapsed().as_nanos() as u64;
-                                        SOFTWARE_FRAME_STATS
-                                            .present_ns_sum
-                                            .fetch_add(present_ns, Ordering::Relaxed);
-                                        update_max(
-                                            &SOFTWARE_FRAME_STATS.present_ns_max,
-                                            present_ns,
-                                        );
-                                        if !hidden && (full_screen || force_full) {
-                                            self.presented_while_visible = true;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        log::warn!("software renderer present failed: {err}");
-                                        self.painter.forget_unpresented_frame();
-                                        self.presented_while_visible = false;
-                                        self.integration.egui_ctx.request_repaint_after(
-                                            core::time::Duration::from_millis(50),
-                                        );
-                                    }
-                                }
                             }
                         }
                     }
@@ -1551,8 +1581,10 @@ impl SoftwareWinitRunning<'_> {
             let mut deltas = deltas;
             deltas.clear();
 
-            self.integration
-                .post_rendering(&self.window, !self.app_requested_hidden);
+            if !paint_or_present_failed || self.app_requested_hidden {
+                self.integration
+                    .post_rendering(&self.window, !self.app_requested_hidden);
+            }
 
             // Frame 1 painted and presented while the window was still hidden
             // (`IsWindowVisible == false`), so Windows discarded that `BitBlt`.
@@ -1561,7 +1593,7 @@ impl SoftwareWinitRunning<'_> {
             let visible_now = self.window.is_visible() != Some(false)
                 && self.window.is_minimized() != Some(true)
                 && self.info.occluded != Some(true);
-            if !self.presented_while_visible && visible_now {
+            if !paint_or_present_failed && !self.presented_while_visible && visible_now {
                 let full_rect = egui_software::PixelRect {
                     min_x: 0,
                     min_y: 0,
@@ -1572,10 +1604,11 @@ impl SoftwareWinitRunning<'_> {
                 let mut present_failed = false;
                 if let Ok(mut slot) = self.surface.try_borrow_mut()
                     && let Some(state) = slot.as_mut()
-                    && state.buffer_mut().is_ok_and(|b| b.age() == 1)
+                    && let Ok(buffer) = state.buffer_mut()
+                    && buffer.age() == 1
                 {
                     self.window.pre_present_notify();
-                    match state.present_rects(&[full_rect], true) {
+                    match buffer.present_rects(&[full_rect], true) {
                         Ok(()) => presented_now = true,
                         Err(err) => {
                             // Do not request an immediate redraw here: that
@@ -1619,7 +1652,6 @@ impl SoftwareWinitRunning<'_> {
             return Ok(EventResult::CloseRequested);
         }
 
-        let _ = event_loop;
         // Repaint scheduling is driven by `set_request_repaint_callback` (which
         // sends `UserEvent::RequestRepaint`), matching `wgpu_integration` and
         // `glow_integration`. Returning `EventResult::Wait` here prevents duplicate
@@ -1807,9 +1839,13 @@ impl WinitApp for SoftwareWinitApp<'_> {
                 }
             }
             winit::event::WindowEvent::Occluded(is_occluded) => {
+                let changed = running.info.occluded != Some(*is_occluded);
                 running.info.occluded = Some(*is_occluded);
                 if !*is_occluded {
                     running.presented_while_visible = false;
+                }
+                if changed {
+                    return Ok(EventResult::RepaintNext(window_id));
                 }
             }
             _ => {}
