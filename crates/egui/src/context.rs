@@ -4299,7 +4299,7 @@ impl Context {
         if !self
             .0
             .accesskit_ever_enabled
-            .load(core::sync::atomic::Ordering::Relaxed)
+            .load(core::sync::atomic::Ordering::Acquire)
         {
             return None;
         }
@@ -4315,7 +4315,7 @@ impl Context {
         if !self
             .0
             .accesskit_ever_enabled
-            .load(core::sync::atomic::Ordering::Relaxed)
+            .load(core::sync::atomic::Ordering::Acquire)
         {
             return false;
         }
@@ -4335,7 +4335,7 @@ impl Context {
         if !self
             .0
             .accesskit_ever_enabled
-            .load(core::sync::atomic::Ordering::Relaxed)
+            .load(core::sync::atomic::Ordering::Acquire)
         {
             return;
         }
@@ -4367,21 +4367,27 @@ impl Context {
 
     /// Enable generation of AccessKit tree updates in all future frames.
     pub fn enable_accesskit(&self) {
-        self.write(|ctx| ctx.is_accesskit_enabled = true);
-        self.0
-            .accesskit_ever_enabled
-            .store(true, core::sync::atomic::Ordering::Relaxed);
-        self.0
-            .accesskit_enabled
-            .store(true, core::sync::atomic::Ordering::Relaxed);
+        self.write(|ctx| {
+            ctx.is_accesskit_enabled = true;
+            // CLEARCPU (#25): update atomic mirrors while holding the write lock so
+            // concurrent enable/disable calls cannot reorder them relative to `ctx`.
+            self.0
+                .accesskit_ever_enabled
+                .store(true, core::sync::atomic::Ordering::Release);
+            self.0
+                .accesskit_enabled
+                .store(true, core::sync::atomic::Ordering::Release);
+        });
     }
 
     /// Disable generation of AccessKit tree updates in all future frames.
     pub fn disable_accesskit(&self) {
-        self.write(|ctx| ctx.is_accesskit_enabled = false);
-        self.0
-            .accesskit_enabled
-            .store(false, core::sync::atomic::Ordering::Relaxed);
+        self.write(|ctx| {
+            ctx.is_accesskit_enabled = false;
+            self.0
+                .accesskit_enabled
+                .store(false, core::sync::atomic::Ordering::Release);
+        });
     }
 
     /// CLEARCPU (#25): whether AccessKit tree generation is currently enabled.
@@ -4389,7 +4395,7 @@ impl Context {
     pub fn is_accesskit_enabled(&self) -> bool {
         self.0
             .accesskit_enabled
-            .load(core::sync::atomic::Ordering::Relaxed)
+            .load(core::sync::atomic::Ordering::Acquire)
     }
 }
 
