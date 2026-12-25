@@ -1,6 +1,6 @@
 # Recent Log
 
-## 2026-12-25 - CPU renderer fast paths, damage coalescing, text/epaint/wgpu overhead
+## 2026-12-25 - CPU renderer fast paths, damage coalescing, text/epaint/wgpu overhead (0.38.1-clearcpu.6)
 
 - `egui_software`: replaced the all-or-nothing `rects.len() > 6` damage-rect cliff with greedy
   min-waste pairwise merging (with overlap absorption for strict disjointness, `MAX_DIRTY_RECTS = 12`);
