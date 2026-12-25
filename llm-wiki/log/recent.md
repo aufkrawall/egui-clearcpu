@@ -1,5 +1,33 @@
 # Recent Log
 
+## 2026-12-25 - Full fork review fixes across all subsystems (0.38.1-clearcpu.8)
+
+- `eframe` (`software_integration.rs`, `epi.rs`): moved `present_rects(self, ...)` onto
+  `FrameBuffer` so the painted `softbuffer::Buffer` is presented directly (fixing macOS CoreGraphics
+  all-black frames and redundant `buffer_mut()` on X11/Wayland); prevented Frame 1 errors from
+  calling `post_rendering` or bypassing the 50 ms backoff; added `handle_platform_output_with_event_loop`,
+  `RepaintNext` on reveal from `App::logic`, and `Occluded` change wakeups; gated `Renderer::Software`
+  on `not(target_arch = "wasm32")`.
+- `egui_software`: invalidated `DamageTracker` on non-empty `forget_last_frame`; preserved additive
+  premultiplied colors (`Color32::TRANSPARENT` checks) in `raster.rs` and `span.rs`; cleared
+  `cached_color` across `paint_text` fallbacks; rejected wide feathering in `fast_rect` /
+  `fast_textured_rect`; added NaN vertex, `i64` atlas-clamp, `usize` fill-size, post-scale split,
+  and atlas `TextureOptions` change guards.
+- `egui` + `egui-winit`: added `Context::hit_test_last_pass_for` and viewport-scoped `HoverCache` /
+  `stable_rect_id`; tracked desktop mouse buttons via a bitmask (`pressed_pointer_buttons`); notified
+  `InputPacing::pointer` in `on_frame`; fixed `register_accesskit_parent` ancestor resolution and
+  cycle/self guards; partitioned modal focus against finalized layer order in `Focus::end_pass` with
+  Shift+Tab first-widget wrap.
+- `egui-wgpu` + `epaint`: split `TextureSnapshots` `record_set`/`record_free` to track actual drains
+  in `paint_and_update_textures`; added topmost fallback in `prepare`, `Suboptimal` reconfigure in
+  `present_clear`, and exact initial `previous_uniform_buffer_content`; added `TextOptions`
+  `same_atlas_contents` / `same_options` (keeping atlas & galleys warm across `Rgb <-> Bgr` and
+  blend-only changes and guarding `NaN`), `apply_cleartype_level` `NaN` guard, local `Resources` for
+  `color_fonts`, and oversized TLS scratch release.
+- Updated `FORK.md`, `llm-wiki/{render-pipeline,repo-map,build}.md`, and `scripts/check_fork.py`
+  (adding `eframe --features software,wgpu,glow`, `epaint --features color_fonts`, and optional
+  `wasm32` check).
+
 ## 2026-12-25 - Review fixes for damage history, additive blending, and AccessKit atomics (0.38.1-clearcpu.7)
 
 - `egui_software/src/damage.rs`: allocate/pop the recycled history slot from `history_pool` before

@@ -3,6 +3,66 @@
 Changes of this fork relative to upstream egui. Upstream's own changes are in
 [CHANGELOG.md](CHANGELOG.md). Tags are named `<egui release>-clearcpu.<n>`.
 
+## 0.38.1-clearcpu.8 - 2026-12-25
+
+### Fixed
+
+- **CPU renderer, macOS presentation and `softbuffer` double-acquire:** `FrameBuffer::present_rects`
+  now consumes and presents the exact buffer that was painted into rather than calling
+  `surface.buffer_mut()` a second time. On macOS (`softbuffer` CoreGraphics), the second call
+  allocated a fresh zeroed buffer and presented an all-black window; on X11/Wayland it performed a
+  redundant buffer acquisition.
+- **CPU renderer, damage recovery after failed presents:** `DamageTracker::forget_last_frame`
+  (`Painter::forget_unpresented_frame`) now invalidates cached tile hashes and history whenever the
+  dropped frame had non-empty changes, preventing stale regions on subsequent frames.
+- **CPU renderer, additive uniform fills and triangles:** `raster::triangle_impl` and
+  `span::{fast_rect, fast_line, fast_textured_rect, fast_rect_interior_split}` now check
+  `Color32::TRANSPARENT` instead of `a() == 0`, so additive premultiplied fills
+  (`Color32::from_rgb_additive`) render identically on fast and slow paths instead of being dropped.
+- **CPU renderer, text curve cache and edge-case guards:** `Painter::paint_text` invalidates its
+  hoisted color-curve slot across fallback glyph blits and triangle draws so >16 mixed upright and
+  italic colors cannot read an evicted curve slot; `fast_rect` and `fast_textured_rect` fall back to
+  the tessellator when `feathering_size_in_pixels > 1.0`; `raster::triangle_impl` skips non-finite
+  vertices; `text.rs` clamps glyph atlas offsets in `i64`; `target.rs` computes full-fill pixel
+  counts in `usize`; `fast_rect_interior_split` guards post-scale coordinates before `i32` casts;
+  and `TextureStore::set` bumps the font-atlas generation when `TextureOptions` change on a partial
+  update.
+- **Software `eframe` integration reliability and parity:** Frame 1 surface/resize/buffer/present
+  failures no longer reveal an unpainted window or bypass the 50 ms retry backoff; custom cursors
+  are forwarded via `handle_platform_output_with_event_loop`; windows revealed during
+  `App::logic` schedule a redraw instead of invoking `App::logic` twice in one turn; `Occluded`
+  transitions schedule a pass so hidden-window residency timers start promptly; and enabling
+  `eframe/software` no longer breaks `wasm32` compilation.
+- **Input pacing, desktop drag tracking, and multi-viewport hover:** `egui-winit` now tracks
+  pressed desktop mouse buttons via a bitmask so drags are treated as active input without enabling
+  touch simulation; `InputPacing::on_frame` updates the pointer throttle when a trailing move frame
+  runs; and `HoverCache` / `set_pointer_stable_rect` / `Context::hit_test_last_pass_for` are scoped
+  per `ViewportId` instead of always querying `ViewportId::ROOT`.
+- **Modal keyboard focus and AccessKit reparenting:** `Focus::end_pass` partitions focusable widgets
+  against the finalized top modal layer and layer z-order so nested modals and Shift+Tab wrapping
+  from the first modal widget stay clamped inside the active modal (while keeping popups above it
+  reachable); `Context::register_accesskit_parent` guards self-parenting and resolves to the nearest
+  existing ancestor so existing nodes are never orphaned.
+- **WGPU texture snapshot sync and surface handling:** `egui-wgpu` now records texture uploads and
+  frees in lockstep with draining `textures_delta.{set,free}` so early returns cannot desynchronize
+  `TextureSnapshots`; `Painter::prepare` falls back to a normal surface if a topmost probe fails;
+  `present_clear` marks `Suboptimal` surfaces for reconfigure; and `Renderer::new` initializes
+  `previous_uniform_buffer_content` to the exact initial uniform state.
+- **Text option `NaN` handling and blend-only updates:** `apply_cleartype_level` treats `NaN` as
+  full coverage instead of zeroing channels; `Fonts::begin_pass` updates blend-only `TextOptions`
+  (`Rgb` <-> `Bgr`, `text_gamma`, `text_contrast`, `text_grayscale_contrast`) in place without
+  rebuilding the font atlas or clearing cached galleys, and treats `NaN` consistently to prevent
+  per-frame atlas rebuilds.
+
+### Improved
+
+- **Glyph rasterization scratch memory:** `FontFace` now uses a local `vello_cpu::Resources` for
+  `color_fonts` rasterization (avoiding permanent thread-local retention of a 4096×4096 glyph atlas)
+  and releases oversized thread-local `RenderContext`/`Pixmap` buffers after unusually large glyphs.
+- **Fork quality gate:** `scripts/check_fork.py` now also checks `eframe` with all three native
+  renderers (`software,wgpu,glow`), `epaint` with `color_fonts`, and `eframe` on
+  `wasm32-unknown-unknown` when that target is installed.
+
 ## 0.38.1-clearcpu.7 - 2026-12-25
 
 ### Fixed
