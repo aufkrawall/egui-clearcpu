@@ -1,5 +1,19 @@
 # Recent Log
 
+## 2026-12-25 - Review fixes for damage history, additive blending, and AccessKit atomics (0.38.1-clearcpu.7)
+
+- `egui_software/src/damage.rs`: allocate/pop the recycled history slot from `history_pool` before
+  ORing `missing_frames` and trim `history` after `push_front`, fixing dropped oldest-frame deltas
+  at `buffer_age == MAX_BUFFER_AGE`; cap `coalesce_dirty_rects` pairwise merging at 64 strips to
+  prevent cubic blowup on scattered frames.
+- `egui_software/src/span.rs`: check `(r | g | b | a) == 0` instead of `a == 0` so additive
+  premultiplied colors (`Color32::from_rgb_additive`) and additive texels blend identically to
+  `raster::blend_over`; add coordinate/UV/stroke-width bounds guards to `fast_textured_rect`,
+  `blit_textured_rect`, and `fast_rect_interior_split`.
+- `egui/src/context.rs`: update `accesskit_enabled` / `accesskit_ever_enabled` inside the
+  `Context` write lock with `Release`/`Acquire` ordering so concurrent enable/disable calls cannot
+  reorder them.
+
 ## 2026-12-25 - CPU renderer fast paths, damage coalescing, text/epaint/wgpu overhead (0.38.1-clearcpu.6)
 
 - `egui_software`: replaced the all-or-nothing `rects.len() > 6` damage-rect cliff with greedy

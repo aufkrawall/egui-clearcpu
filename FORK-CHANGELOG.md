@@ -3,6 +3,22 @@
 Changes of this fork relative to upstream egui. Upstream's own changes are in
 [CHANGELOG.md](CHANGELOG.md). Tags are named `<egui release>-clearcpu.<n>`.
 
+## 0.38.1-clearcpu.7 - 2026-12-25
+
+### Fixed
+
+- **CPU renderer, `MAX_BUFFER_AGE` damage history:** `DamageTracker::plan` no longer evicts the
+  oldest history entry before ORing `buffer_age - 1` prior frames, preventing stale tiles on
+  age-`MAX_BUFFER_AGE` swapchain buffers.
+- **CPU renderer, additive blending and bounds guards:** `span::blend_uniform_span`, `span::fill`,
+  and textured-rect blitters preserve additive premultiplied colors (`a == 0` with non-zero RGB)
+  instead of skipping them; `coalesce_dirty_rects` caps pairwise merging at 64 strips to prevent
+  cubic blowup on scattered frames; and `fast_textured_rect` / `fast_rect_interior_split` guard
+  against extreme coordinates, UVs, and stroke widths.
+- **AccessKit atomic mirror synchronization:** `Context::enable_accesskit` and `disable_accesskit`
+  now update the atomic mirrors while holding the `Context` write lock with `Release`/`Acquire`
+  ordering, preventing concurrent enable/disable calls from desynchronizing `is_accesskit_enabled`.
+
 ## 0.38.1-clearcpu.6 - 2026-12-25
 
 ### Improved
