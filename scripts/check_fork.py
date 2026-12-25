@@ -56,6 +56,14 @@ def main() -> int:
         ("format", ["fmt", *crates] + ([] if args.fix else ["--", "--check"])),
         ("clippy", ["clippy", *crates, "--all-targets", *deny]),
         ("clippy, software renderer", ["clippy", *SOFTWARE, "--all-targets", *deny]),
+        (
+            "clippy, eframe all renderers",
+            ["clippy", "-p", "eframe", "--features", "software,wgpu,glow", "--all-targets", *deny],
+        ),
+        (
+            "clippy, epaint color_fonts",
+            ["clippy", "-p", "epaint", "--features", "color_fonts", "--all-targets", *deny],
+        ),
         # The GPU tests of these two are run by hand, so make sure that they still build.
         ("clippy, egui_kittest", ["clippy", "-p", "egui_kittest", "--all-features", "--all-targets", *deny]),
         (
@@ -65,6 +73,38 @@ def main() -> int:
         ("tests", ["test", "--no-fail-fast", *crates]),
         ("tests, software renderer", ["test", "--no-fail-fast", *SOFTWARE]),
     ]
+
+    # Check that enabling `software` alongside web features never breaks wasm32 builds
+    # when the wasm32 target stdlib is installed on this host.
+    rustup = shutil.which("rustup") or shutil.which("rustup", path=str(Path(cargo).parent))
+    has_wasm = False
+    if rustup is not None:
+        probe = subprocess.run(
+            [rustup, "target", "list", "--installed"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        has_wasm = probe.returncode == 0 and "wasm32-unknown-unknown" in probe.stdout.splitlines()
+    if has_wasm:
+        steps.append(
+            (
+                "check, eframe wasm32 + software feature",
+                [
+                    "check",
+                    "-p",
+                    "eframe",
+                    "--target",
+                    "wasm32-unknown-unknown",
+                    "--no-default-features",
+                    "--features",
+                    "default_fonts,glow,software",
+                ],
+            )
+        )
+    else:
+        print("note: skipping wasm32 eframe check (wasm32-unknown-unknown target not installed)")
     failed = []
     for name, command in steps:
         print(f"==> {name}: cargo {' '.join(command)}", flush=True)

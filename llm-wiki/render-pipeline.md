@@ -1,6 +1,6 @@
 # Render Pipeline
 
-Last verified: 2026-12-24.
+Last verified: 2026-12-25.
 
 Primary sources: `crates/egui_software/`, `crates/egui-wgpu/src/{renderer.rs,egui_lcd.wgsl}`,
 `crates/epaint/src/text/{font_face.rs,subpixel.rs,glyph_blend.rs}`, `crates/eframe/src/native/software_integration.rs`.
@@ -28,7 +28,7 @@ The fork never reads system settings. Sub-pixel text is off until the app sets
 if all of these hold:
 
 - **The renderer can blend it.** The software renderer always can. For wgpu, ask
-  `RenderState::supports_subpixel_text()`. Glow cannot.
+  `Renderer::supports_subpixel_text(&device)`. Glow cannot.
 - **The display has horizontal RGB or BGR stripes** and the user has sub-pixel smoothing enabled.
 - **Nothing rescales the window afterwards:** no remote desktop, no DPI-unaware process, no
   rotated display.

@@ -265,7 +265,7 @@ this to be optional. **Coverage:** the tests in `input_pacing.rs`.
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/egui/src/context.rs` | new `Context::hit_test_last_pass(pos)` that runs the same `hit_test` over `prev_pass.widgets` (interactable layers only, sorted, layer transforms applied, `interact_radius`) that `begin_pass` runs for the live pointer; new `Context::is_accesskit_enabled()` | lets integrations answer "would the hovered widgets change if the pointer were at `pos`?" between frames without running a pass (#10), and lets the app log once if UI Automation activates AccessKit |
+| `crates/egui/src/context.rs` | new `Context::hit_test_last_pass(pos)` and `Context::hit_test_last_pass_for(viewport_id, pos)` that run the same `hit_test` over `prev_pass.widgets` (interactable layers only, sorted, layer transforms applied, `interact_radius`) that `begin_pass` runs for the live pointer; new `Context::is_accesskit_enabled()` | lets integrations answer "would the hovered widgets change if the pointer were at `pos`?" between frames without running a pass (#10), including for secondary viewports, and lets the app log once if UI Automation activates AccessKit |
 
 Plain oversight-style accessors, plausibly upstreamable. **Coverage:** exercised through `egui-winit`'s `hover_target_change_detection` test, which runs a real pass with a widget and checks same-widget/off-widget/interact-radius/blank comparisons.
 
@@ -274,7 +274,7 @@ Plain oversight-style accessors, plausibly upstreamable. **Coverage:** exercised
 | File | Change | Why |
 | --- | --- | --- |
 | `crates/egui_software/src/damage.rs` | **new** — `DamageTracker`, `DamageStats`, 64×64 tile hashing, disjoint rect merging (`merge_dirty_tiles`), conservative per-shape pixel bounds, ABA-safe `Arc<Galley>` retention, content-hashed `Mesh`es | avoids clearing, rasterizing, and presenting all 3.6M pixels on hover changes or periodic ticks when only a small region changed, and skips painting/presenting completely when zero tiles changed |
-| `crates/egui_software/src/texture.rs` | per-texture monotonic `generation` counter (bumped on full upload, on any partial update of a non-atlas texture, on an atlas partial update that rewrites texels which already hold content, and on free) | ensures texture replacements/icon loads invalidate affected tiles; the extra atlas rule catches epaint's slot reuse (its overflow path restarts the cursor inside the atlas and overwrites live cells), while a fresh glyph slot still costs nothing because filling empty space never bumps |
+| `crates/egui_software/src/texture.rs` | per-texture monotonic `generation` counter (bumped on full upload, on any partial update of a non-atlas texture, on an atlas partial update that rewrites texels which already hold content or changes `TextureOptions`, and on free) | ensures texture replacements/icon loads and sampler-option changes invalidate affected tiles; the extra atlas rule catches epaint's slot reuse (its overflow path restarts the cursor inside the atlas and overwrites live cells), while a fresh glyph slot still costs nothing because filling empty space never bumps |
 | `crates/egui_software/src/curves.rs` | `TextCurves::key()` | included in the frame damage key |
 | `crates/egui_software/src/lib.rs` | `Painter::paint_shapes_damaged`, `paint_with_scissor`, shared `paint_flat_shapes_in_rects` | clears and repaints only disjoint dirty rects with strict per-rect scissor clipping across fast rects, text + underlines, and tessellated batches |
 | `crates/eframe/src/native/software_integration.rs` | uses `paint_shapes_damaged`, forces full paint/present when `!has_presented_once \|\| !presented_while_visible \|\| buffer.age() != 1` where `age()` is `softbuffer::Buffer::age()` on X11/Wayland and the DIB's presented flag on Win32, re-presents immediately once `post_rendering` reveals the initially hidden window, skips `present` when 0 tiles are dirty, calls `present_with_damage` for partial updates, records `SoftwareFrameStats` | eliminates full-window `BitBlt`s when idle or partially damaged while preventing white unblitted tiles on startup/tray-restore/un-occlude |
@@ -301,10 +301,14 @@ The frame key covers every tessellation option that changes pixels for unmodifie
 target size, `pixels_per_point`, clear colour, text mode, sub-pixel mode, the text's
 alpha correction, `round_rects_to_pixels`, `round_text_to_pixels`, `round_line_segments_to_pixels`,
 `coarse_tessellation_culling`, `feathering`, `feathering_size_in_pixels`,
-`prerasterized_discs`, `bezier_tolerance`, `epsilon` and the font atlas size. The `debug_*`
-toggles are the deliberate exception: they change the shapes that get emitted, which the
-per-shape hash covers. A missing entry here does not show up as a test failure; it shows up
-as a stale region.
+`prerasterized_discs`, `debug_paint_clip_rects`, `debug_ignore_clip_rects`,
+`debug_paint_text_rects`, `bezier_tolerance`, `epsilon` and the font atlas size. Only
+`parallel_tessellation` (order-only) and `validate_meshes` (invalid meshes only) are omitted.
+A missing entry here does not show up as a test failure; it shows up as a stale region.
+
+When an unpresented frame had non-empty tile damage (e.g. a failed present),
+`DamageTracker::forget_last_frame()` invalidates `last_key` and clears history so the next
+frame forces a full repaint instead of diffing against the unpresented `tile_hashes`.
 
 `Shape::Circle` is hashed together with the font atlas even though the shape names no
 texture: a small filled circle can be tessellated through a prerasterized disc that lives in
@@ -317,7 +321,7 @@ could end up blank, stale, invisible or unresponsive without any error surfacing
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/eframe/src/native/software_integration.rs` | **Windows surface replaced**: `mod platform_surface` now owns a `CreateCompatibleDC` + top-down `CreateDIBSection` buffer instead of `softbuffer`, presents with per-rect `BitBlt` whose result is checked, `ValidateRect`s only what it blitted, merges `GetUpdateRect` into the present set (`rects_to_present`), returns `Result` from every GDI step, retries a failed resize/buffer/present after 50 ms instead of aborting, and skips running `ui` at all for hidden/minimized/0×0 windows after the first frame (`update_logic_only`). Non-Windows keeps `softbuffer` behind the same `FrameBuffer`/`SurfaceState` shape | softbuffer 0.4.8 ignored `BitBlt` failures and validated the whole window, so a failed blit froze garbage; a `WM_PAINT` with no dirty egui tiles skipped the blit entirely; GDI allocation asserted (fatal in release); and a paint error from inside `WM_PAINT` used to re-enter the paint |
+| `crates/eframe/src/native/software_integration.rs` | **Windows surface replaced**: `mod platform_surface` now owns a `CreateCompatibleDC` + top-down `CreateDIBSection` buffer instead of `softbuffer`, presents with per-rect `BitBlt` whose result is checked, `ValidateRect`s only what it blitted, merges `GetUpdateRect` into the present set (`rects_to_present`), returns `Result` from every GDI step, retries a failed resize/buffer/present after 50 ms instead of aborting (without revealing an unpainted Frame 1 or bypassing the 50 ms backoff), uses `handle_platform_output_with_event_loop`, wakes on `Occluded` transitions, and skips running `ui` at all for hidden/minimized/0×0 windows after the first frame (`update_logic_only`, returning `RepaintNext` if `logic` reveals the window). Non-Windows keeps `softbuffer` behind the same `FrameBuffer`/`SurfaceState` shape where `FrameBuffer::present_rects(self, ...)` consumes and presents the exact painted buffer (required on macOS CoreGraphics, where a second `buffer_mut()` allocates a fresh zeroed buffer) | softbuffer 0.4.8 ignored `BitBlt` failures and validated the whole window, so a failed blit froze garbage; a `WM_PAINT` with no dirty egui tiles skipped the blit entirely; GDI allocation asserted (fatal in release); a second `buffer_mut()` on macOS discarded all painted pixels; and a paint error from inside `WM_PAINT` used to re-enter the paint |
 | `crates/eframe/src/native/software_integration.rs` | The DIB may be larger than the window (`buffer_allocation`): a step of a live resize allocates an eighth more pixels, and later steps paint into the same bitmap with a stride (`Win32Buffer::fit`). Opening, maximizing and snapping allocate exactly. A buffer more than 20 % too large is replaced. | A new DIB section consists of zeroed pages that fault in one by one: 1.8 ms for 2240 x 1680 pixels, against 0.3 ms to fill one that is already mapped, on every step. A file mapping with several DIB sections on it would keep the stride tight, but each new view faults again. |
 | `crates/eframe/src/native/run.rs` | `throttle_invisible_repaint` (a burst is delayed to `last + 100 ms`, an idle window wakes immediately), `in_check_redraw` re-entrancy guard, `windows_next_repaint_times` cleared before painting | the invisible-window repaint loop could recurse into `check_redraw_requests` and throttled tray-restore/hotkey wakeups to 100 ms+ |
 | `crates/eframe/src/native/{epi_integration,glow_integration,wgpu_integration}.rs` | `min_inner_size` clamped to the largest monitor's point size; `is_visible` also honours `window.is_visible()` and a window that `App::logic` shows again returns `EventResult::RepaintNext`; a transient `set_window` failure warns and retries instead of ending the loop; `post_rendering(window, reveal_first_frame)` does not reveal the window when the app itself asked for it to stay hidden in the same frame (`note_visibility_commands` in the software backend) | a 720×480 logical minimum exceeded small/high-zoom viewports, a revealed-but-unpainted window waited for an unrelated event, and a start-in-tray launch had its `ViewportCommand::Visible(false)` overridden by eframe's first-frame reveal — leaving the window visible with nothing left to hide it |
@@ -588,8 +592,14 @@ Things that are safe today but would silently break the sub-pixel path:
   the active sub-pixel mode and an atlas state that actually contains LCD tags. Relaxing
   any one of those conditions reinterprets solid UI geometry, ordinary textures or
   grayscale/color glyphs as coverage.
-- **`TextOptions` gaining fields upstream.** It is compared by value to decide atlas
-  invalidation; a new field that we do not thread through means stale atlases.
+- **`TextOptions` gaining fields upstream.** `TextOptions::same_atlas_contents` and
+  `TextOptions::same_options` decide whether a change rebuilds the font atlas or updates
+  blend-only parameters in place; any new upstream field must be added to both.
+- **`GalleyCache::hash_simple_job` vs `LayoutJob::simple`.** `hash_simple_job` (#25) mirrors
+  the `Hash` representation of `LayoutJob::simple` without allocating a `Vec<LayoutSection>`.
+  If upstream adds or reorders fields on `LayoutJob`, `LayoutSection`, or `TextFormat`,
+  `hash_simple_job` must be updated in lockstep (`hash_simple_job_matches_layout_job_simple`
+  catches drift).
 - **`epaint::Vertex` layout changes.** The software rasterizer reproduces the glow shader
   against this exact layout.
 - **`RowVisuals` / `glyph_vertex_range` changes** in `text_layout.rs`. The software text path

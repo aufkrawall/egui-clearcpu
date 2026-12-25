@@ -1,6 +1,6 @@
 # Repo Map
 
-Last verified: 2026-12-22
+Last verified: 2026-12-25
 
 Only what the fork adds or changes. `git diff --stat <base>..clearcpu` is the authority.
 
@@ -8,11 +8,13 @@ Only what the fork adds or changes. `git diff --stat <base>..clearcpu` is the au
 
 | Path | Role |
 | --- | --- |
-| `crates/egui_software/` | CPU rasterizer: text blits, rect and triangle fills, damage tracking |
+| `crates/egui_software/` | CPU rasterizer: text blits, rect/line/triangle fills, curves, damage tracking (`curves.rs`, `damage.rs`, `math.rs`, `raster.rs`, `span.rs`, `text.rs`) |
 | `crates/eframe/src/native/software_integration.rs` | eframe backend for it; adapted from `glow_integration.rs` |
 | `crates/epaint/src/text/subpixel.rs` | sub-pixel modes, LCD filters, coverage filtering |
+| `crates/epaint/src/text/glyph_blend.rs` | shared DirectWrite-style gamma/contrast alpha correction |
 | `crates/egui-wgpu/src/egui_lcd.wgsl` | dual-source shader for LCD text |
 | `crates/egui-wgpu/src/renderer/lcd_text.rs` | helpers and tests for LCD text |
+| `crates/egui-wgpu/src/renderer/side_by_side.rs` | concurrent shader/pipeline creation helper |
 | `crates/egui-wgpu/src/texture_snapshots.rs` | texture copies for a new device |
 | `crates/egui-winit/src/input_pacing.rs` | when mouse moves and wheel events repaint |
 | `crates/egui_kittest/tests/subpixel_text.rs` | manual GPU suite for wgpu |

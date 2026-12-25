@@ -1,6 +1,6 @@
 # Build, Test and Release
 
-Last verified: 2026-12-22
+Last verified: 2026-12-25
 
 ## Gate
 
@@ -8,8 +8,10 @@ Last verified: 2026-12-22
 
 1. `cargo fmt --check` for the crates below
 2. `cargo clippy --all-targets` for them, with warnings as errors
-3. the same for eframe with only the software renderer, for `egui_kittest` with all features, and for
-   `egui_glow` with `winit`
+3. the same for eframe with only the software renderer, for eframe with all three native renderers
+   (`software,wgpu,glow`), for `epaint` with `color_fonts`, for `egui_kittest` with all features,
+   and for `egui_glow` with `winit` (plus a `wasm32-unknown-unknown` `eframe` check when that
+   target is installed)
 4. the tests for the crates below and for the software build
 
 Crates: `emath`, `ecolor`, `epaint`, `epaint_default_fonts`, `egui`, `egui-winit`, `egui_glow`,
