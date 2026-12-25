@@ -44,7 +44,7 @@ use crate::texture::Texture;
 pub fn fast_rect(
     shape: &RectShape,
     pixels_per_point: f32,
-    round_default: bool,
+    options: &TessellationOptions,
 ) -> Option<PixelRect> {
     let RectShape {
         rect,
@@ -67,10 +67,13 @@ pub fn fast_rect(
     if !stroke.is_empty() {
         return None; // the stroke is a separate band; let the tessellator place it
     }
-    if fill.a() == 0 {
+    if *fill == Color32::TRANSPARENT {
         return None; // nothing to draw, but let the normal path decide that
     }
-    if !round_to_pixels.unwrap_or(round_default) {
+    if options.feathering && options.feathering_size_in_pixels > 1.0001 {
+        return None; // wider feathering bleeds outside the pixel-aligned edges
+    }
+    if !round_to_pixels.unwrap_or(options.round_rects_to_pixels) {
         return None; // not snapped, so the edges genuinely are anti-aliased
     }
     if !rect.is_finite() || rect.width() <= 0.0 || rect.height() <= 0.0 {
@@ -117,7 +120,7 @@ pub fn fast_line(
     pixels_per_point: f32,
     options: &TessellationOptions,
 ) -> Option<PixelRect> {
-    if stroke.width <= 0.0 || !stroke.width.is_finite() || stroke.color.a() == 0 {
+    if stroke.width <= 0.0 || !stroke.width.is_finite() || stroke.color == Color32::TRANSPARENT {
         return None;
     }
     if !options.round_line_segments_to_pixels
@@ -215,7 +218,7 @@ pub struct FastTexturedRect {
 pub fn fast_textured_rect(
     shape: &RectShape,
     pixels_per_point: f32,
-    round_default: bool,
+    options: &TessellationOptions,
 ) -> Option<FastTexturedRect> {
     let RectShape {
         rect,
@@ -236,10 +239,13 @@ pub fn fast_textured_rect(
     if !corner_radius.is_same() || corner_radius.nw != 0 {
         return None;
     }
-    if *blur_width != 0.0 || *angle != 0.0 || !stroke.is_empty() || fill.a() == 0 {
+    if *blur_width != 0.0 || *angle != 0.0 || !stroke.is_empty() || *fill == Color32::TRANSPARENT {
         return None;
     }
-    if !round_to_pixels.unwrap_or(round_default) {
+    if options.feathering && options.feathering_size_in_pixels > 1.0001 {
+        return None;
+    }
+    if !round_to_pixels.unwrap_or(options.round_rects_to_pixels) {
         return None;
     }
     if !rect.is_finite()
@@ -540,7 +546,7 @@ pub fn fast_rect_interior_split(
         round_to_pixels,
     } = shape;
 
-    if fill.a() == 0 || *blur_width != 0.0 || brush.is_some() || *angle != 0.0 {
+    if *fill == Color32::TRANSPARENT || *blur_width != 0.0 || brush.is_some() || *angle != 0.0 {
         return None;
     }
     if !round_to_pixels.unwrap_or(options.round_rects_to_pixels) {
@@ -579,26 +585,38 @@ pub fn fast_rect_interior_split(
     }
 
     // Compute exact pixel bounds of the rounded rect (matching `tessellate_rect`).
-    let (min_x, min_y, max_x, max_y) = if has_stroke && *stroke_kind == StrokeKind::Middle {
+    let (min_x_f, min_y_f, max_x_f, max_y_f) = if has_stroke && *stroke_kind == StrokeKind::Middle {
         let mut r = *rect;
         stroke.round_center_to_pixel(pixels_per_point, &mut r.min.x);
         stroke.round_center_to_pixel(pixels_per_point, &mut r.min.y);
         stroke.round_center_to_pixel(pixels_per_point, &mut r.max.x);
         stroke.round_center_to_pixel(pixels_per_point, &mut r.max.y);
         (
-            floor_exact(r.min.x * pixels_per_point) as i32,
-            floor_exact(r.min.y * pixels_per_point) as i32,
-            ceil_exact(r.max.x * pixels_per_point) as i32,
-            ceil_exact(r.max.y * pixels_per_point) as i32,
+            floor_exact(r.min.x * pixels_per_point),
+            floor_exact(r.min.y * pixels_per_point),
+            ceil_exact(r.max.x * pixels_per_point),
+            ceil_exact(r.max.y * pixels_per_point),
         )
     } else {
         (
-            round_exact(rect.min.x * pixels_per_point) as i32,
-            round_exact(rect.min.y * pixels_per_point) as i32,
-            round_exact(rect.max.x * pixels_per_point) as i32,
-            round_exact(rect.max.y * pixels_per_point) as i32,
+            round_exact(rect.min.x * pixels_per_point),
+            round_exact(rect.min.y * pixels_per_point),
+            round_exact(rect.max.x * pixels_per_point),
+            round_exact(rect.max.y * pixels_per_point),
         )
     };
+    if ![min_x_f, min_y_f, max_x_f, max_y_f]
+        .iter()
+        .all(|v| v.is_finite() && v.abs() <= 1.0e7)
+    {
+        return None;
+    }
+    let (min_x, min_y, max_x, max_y) = (
+        min_x_f as i32,
+        min_y_f as i32,
+        max_x_f as i32,
+        max_y_f as i32,
+    );
     if max_x - min_x < 16 || max_y - min_y < 16 {
         return None;
     }
@@ -907,6 +925,10 @@ mod tests {
         RectShape::filled(rect, CornerRadius::ZERO, fill)
     }
 
+    fn default_opts() -> TessellationOptions {
+        TessellationOptions::default()
+    }
+
     #[test]
     fn a_plain_pixel_aligned_rect_qualifies() {
         let s = plain(
@@ -914,7 +936,7 @@ mod tests {
             Color32::WHITE,
         );
         assert_eq!(
-            fast_rect(&s, 1.0, true),
+            fast_rect(&s, 1.0, &default_opts()),
             Some(PixelRect {
                 min_x: 4,
                 min_y: 8,
@@ -930,7 +952,7 @@ mod tests {
             Rect::from_min_max(pos2(4.0, 8.0), pos2(20.0, 24.0)),
             Color32::WHITE,
         );
-        let r = fast_rect(&s, 2.0, true).expect("qualifies");
+        let r = fast_rect(&s, 2.0, &default_opts()).expect("qualifies");
         assert_eq!((r.min_x, r.min_y, r.max_x, r.max_y), (8, 16, 40, 48));
     }
 
@@ -938,18 +960,19 @@ mod tests {
     /// shape. Each of these is a distinct way to get it wrong.
     #[test]
     fn shapes_with_real_geometry_are_refused() {
+        let opts = default_opts();
         let base = Rect::from_min_max(pos2(4.0, 4.0), pos2(20.0, 20.0));
 
         let rounded = RectShape::filled(base, CornerRadius::same(4), Color32::WHITE);
-        assert!(fast_rect(&rounded, 1.0, true).is_none(), "rounded corners");
+        assert!(fast_rect(&rounded, 1.0, &opts).is_none(), "rounded corners");
 
         let mut blurred = plain(base, Color32::WHITE);
         blurred.blur_width = 4.0;
-        assert!(fast_rect(&blurred, 1.0, true).is_none(), "blur / shadow");
+        assert!(fast_rect(&blurred, 1.0, &opts).is_none(), "blur / shadow");
 
         let mut rotated = plain(base, Color32::WHITE);
         rotated.angle = 0.3;
-        assert!(fast_rect(&rotated, 1.0, true).is_none(), "rotation");
+        assert!(fast_rect(&rotated, 1.0, &opts).is_none(), "rotation");
 
         let stroked = RectShape::new(
             base,
@@ -958,14 +981,29 @@ mod tests {
             Stroke::new(1.0, Color32::RED),
             StrokeKind::Inside,
         );
-        assert!(fast_rect(&stroked, 1.0, true).is_none(), "stroke");
+        assert!(fast_rect(&stroked, 1.0, &opts).is_none(), "stroke");
 
         let mut unsnapped = plain(base, Color32::WHITE);
         unsnapped.round_to_pixels = Some(false);
-        assert!(fast_rect(&unsnapped, 1.0, true).is_none(), "not snapped");
+        assert!(fast_rect(&unsnapped, 1.0, &opts).is_none(), "not snapped");
 
         let transparent = plain(base, Color32::TRANSPARENT);
-        assert!(fast_rect(&transparent, 1.0, true).is_none(), "no fill");
+        assert!(fast_rect(&transparent, 1.0, &opts).is_none(), "no fill");
+
+        let wide_feather = TessellationOptions {
+            feathering_size_in_pixels: 3.0,
+            ..opts
+        };
+        assert!(
+            fast_rect(&plain(base, Color32::WHITE), 1.0, &wide_feather).is_none(),
+            "wide feathering"
+        );
+
+        let additive = plain(base, Color32::from_rgb_additive(32, 64, 96));
+        assert!(
+            fast_rect(&additive, 1.0, &opts).is_some(),
+            "additive fill qualifies"
+        );
     }
 
     /// A rect narrower than the feathering is drawn by the tessellator as a *faded* line,
@@ -977,18 +1015,19 @@ mod tests {
             Rect::from_min_max(pos2(4.0, 4.0), pos2(20.0, 4.75)),
             Color32::WHITE,
         );
-        assert!(fast_rect(&thin, 1.0, true).is_none());
+        assert!(fast_rect(&thin, 1.0, &default_opts()).is_none());
     }
 
     #[test]
     fn degenerate_rects_are_refused() {
+        let opts = default_opts();
         for r in [
             Rect::from_min_max(pos2(4.0, 4.0), pos2(4.0, 20.0)),
             Rect::from_min_max(pos2(20.0, 4.0), pos2(4.0, 20.0)),
             Rect::from_min_max(pos2(f32::NAN, 4.0), pos2(20.0, 20.0)),
         ] {
             assert!(
-                fast_rect(&plain(r, Color32::WHITE), 1.0, true).is_none(),
+                fast_rect(&plain(r, Color32::WHITE), 1.0, &opts).is_none(),
                 "{r:?}"
             );
         }

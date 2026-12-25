@@ -268,6 +268,7 @@ impl TextureStore {
                     log_missing_patch(id);
                     return;
                 };
+                let options_changed = tex.options != delta.options;
                 tex.options = delta.options;
                 let mut overwrote_live_texels = false;
                 for row in 0..h {
@@ -312,7 +313,7 @@ impl TextureStore {
                 // is a full one that does bump -- at worst one frame of stale glyphs, in the
                 // state epaint already logs a warning about. Any other texture patched in place
                 // may change pixels of existing meshes.
-                if id != TextureId::Managed(0) || overwrote_live_texels {
+                if id != TextureId::Managed(0) || overwrote_live_texels || options_changed {
                     self.bump_generation(id);
                 }
             }

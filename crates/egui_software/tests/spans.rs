@@ -647,7 +647,11 @@ fn additive_colors_and_texels_blend_identically() {
         48.0,
         Color32::from_rgb_additive(64, 96, 128),
     );
-    assert_identical(&[bg.clone(), additive_rect], 1.0, "additive uniform rect");
+    let uniform_fast = render(&[bg.clone(), additive_rect.clone()], 1.0, true);
+    let uniform_slow = render(&[bg.clone(), additive_rect], 1.0, false);
+    assert_eq!(uniform_fast, uniform_slow, "additive uniform rect diverged");
+    // Confirm the additive uniform rect actually brightened the interior (not both no-ops).
+    assert_eq!(uniform_fast[20 * W as usize + 20], 0x0060_90c0);
 
     let atlas = ImageDelta::full(
         ColorImage::new([1, 1], vec![Color32::WHITE]),
@@ -738,4 +742,214 @@ fn oversized_textured_rect_does_not_overflow() {
     let mut target = Target::new(&mut buf, W, H).expect("target");
     Painter::clear(&mut target, BG);
     painter.paint_shapes(&mut target, &ctx(1.0), clipped);
+}
+
+/// Wider feathering (`feathering_size_in_pixels > 1.0`) softens straight edges past the
+/// pixel-aligned rect, so `fast_rect` and `fast_textured_rect` must fall back to the
+/// tessellator and match it bit-for-bit.
+#[test]
+fn wide_feathering_falls_back_to_tessellator() {
+    use epaint::{Brush, textures::TextureFilter};
+    use std::sync::Arc;
+
+    let mut c = ctx(1.0);
+    c.options.feathering = true;
+    c.options.feathering_size_in_pixels = 3.0;
+
+    let atlas = ImageDelta::full(
+        ColorImage::new([1, 1], vec![Color32::WHITE]),
+        TextureOptions::NEAREST,
+    );
+    let tex_id = TextureId::Managed(1);
+    let tex_delta = ImageDelta::full(
+        ColorImage::new([16, 16], vec![Color32::from_rgb(0x30, 0xb0, 0x70); 16 * 16]),
+        TextureOptions {
+            magnification: TextureFilter::Nearest,
+            minification: TextureFilter::Nearest,
+            ..Default::default()
+        },
+    );
+    let mut textured = RectShape::filled(
+        Rect::from_min_max(pos2(48.0, 12.0), pos2(80.0, 44.0)),
+        CornerRadius::ZERO,
+        Color32::WHITE,
+    );
+    textured.brush = Some(Arc::new(Brush {
+        fill_texture_id: tex_id,
+        uv: Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+    }));
+    let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(W as f32, H as f32));
+    let clipped = vec![
+        ClippedShape::new(
+            clip,
+            filled(10.0, 12.0, 40.0, 44.0, Color32::from_rgb(0xe0, 0x80, 0x20)),
+        ),
+        ClippedShape::new(clip, Shape::Rect(textured)),
+    ];
+
+    let mut fast_buf = vec![0u32; (W * H) as usize];
+    let mut slow_buf = vec![0u32; (W * H) as usize];
+    {
+        let mut painter = Painter::new();
+        painter.set_texture(TextureId::Managed(0), &atlas);
+        painter.set_texture(tex_id, &tex_delta);
+        let mut target = Target::new(&mut fast_buf, W, H).expect("target");
+        Painter::clear(&mut target, BG);
+        painter.paint_shapes(&mut target, &c, clipped.clone());
+    }
+    {
+        let mut painter = Painter::new();
+        painter.set_texture(TextureId::Managed(0), &atlas);
+        painter.set_texture(tex_id, &tex_delta);
+        let mut target = Target::new(&mut slow_buf, W, H).expect("target");
+        Painter::clear(&mut target, BG);
+        let prims =
+            epaint::Tessellator::new(1.0, c.options, [1, 1], vec![]).tessellate_shapes(clipped);
+        painter.paint(&mut target, 1.0, &prims);
+    }
+    assert_eq!(
+        fast_buf, slow_buf,
+        "wide feathering diverged from tessellator"
+    );
+}
+
+/// Non-finite triangle vertices must be skipped rather than snapping to `(0, 0)`.
+#[test]
+fn nan_triangle_vertex_draws_nothing() {
+    let mut mesh = epaint::Mesh::default();
+    mesh.vertices.push(epaint::Vertex {
+        pos: pos2(f32::NAN, 10.0),
+        uv: epaint::WHITE_UV,
+        color: Color32::WHITE,
+    });
+    mesh.vertices.push(epaint::Vertex {
+        pos: pos2(40.0, 0.0),
+        uv: epaint::WHITE_UV,
+        color: Color32::WHITE,
+    });
+    mesh.vertices.push(epaint::Vertex {
+        pos: pos2(0.0, 40.0),
+        uv: epaint::WHITE_UV,
+        color: Color32::WHITE,
+    });
+    mesh.indices.extend_from_slice(&[0, 1, 2]);
+    let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(W as f32, H as f32));
+    let prim = epaint::ClippedPrimitive {
+        clip_rect: clip,
+        primitive: epaint::Primitive::Mesh(mesh),
+    };
+    let mut buf = vec![0u32; (W * H) as usize];
+    let mut target = Target::new(&mut buf, W, H).expect("target");
+    Painter::clear(&mut target, BG);
+    let mut painter = Painter::new();
+    painter.paint(&mut target, 1.0, &[prim]);
+    let expected = vec![pack_rgb(BG.r(), BG.g(), BG.b()); (W * H) as usize];
+    assert_eq!(buf, expected, "triangle with NaN vertex must not paint");
+}
+
+/// Regression test: mixing upright glyphs with >16 distinct italic fallback colors in one
+/// galley must not let `paint_text`'s `cached_color` index point at an evicted `TextCurves`
+/// ring slot.
+#[test]
+fn paint_text_invalidates_cached_color_across_fallback_curve_evictions() {
+    use epaint::text::{
+        FontDefinitions, FontId, Fonts, LayoutJob, SubpixelMode, TextFormat, TextOptions,
+    };
+
+    let text_opts = TextOptions {
+        subpixel: SubpixelMode::Rgb,
+        ..Default::default()
+    };
+    let mut fonts = Fonts::new(text_opts, FontDefinitions::default());
+    let mut job = LayoutJob::default();
+    let first_color = Color32::from_rgb(240, 40, 40);
+    job.append(
+        "A\n",
+        0.0,
+        TextFormat {
+            font_id: FontId::proportional(14.0),
+            color: first_color,
+            ..Default::default()
+        },
+    );
+    // 20 distinct italic glyphs go through the fallback `raster::triangle_text` path and
+    // wrap `TextCurves`'s 16-entry ring buffer, evicting `first_color`'s original slot.
+    for i in 0..20u8 {
+        job.append(
+            "X",
+            0.0,
+            TextFormat {
+                font_id: FontId::proportional(14.0),
+                color: Color32::from_rgb(20 + i * 10, 220 - i * 8, 60 + i * 7),
+                italics: true,
+                ..Default::default()
+            },
+        );
+    }
+    // Same color as row 0's upright glyph, immediately after the fallback evicted its slot.
+    job.append(
+        "\nA",
+        0.0,
+        TextFormat {
+            font_id: FontId::proportional(14.0),
+            color: first_color,
+            ..Default::default()
+        },
+    );
+
+    let galley = std::sync::Arc::new(fonts.layout_uncached(1.0, std::sync::Arc::new(job)));
+    let delta = fonts.font_image_delta().expect("atlas delta");
+    let tex_size = fonts.font_image_resolution();
+
+    let (w, h) = (320u32, 96u32);
+    let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(w as f32, h as f32));
+    let pos = pos2(4.0, 4.0);
+    let shape = ClippedShape::new(
+        clip,
+        Shape::Text(epaint::TextShape::new(
+            pos,
+            std::sync::Arc::clone(&galley),
+            Color32::WHITE,
+        )),
+    );
+    let shape_ctx = ShapeContext {
+        pixels_per_point: 1.0,
+        options: TessellationOptions::default(),
+        font_tex_size: tex_size,
+        prepared_discs: vec![],
+    };
+
+    let mut painter = Painter::new();
+    painter.set_text_mode(TextMode::Blit);
+    painter.set_text_options(&text_opts);
+    painter.set_texture(TextureId::Managed(0), &delta);
+    let mut buf = vec![0u32; (w * h) as usize];
+    let mut target = Target::new(&mut buf, w, h).expect("target");
+    Painter::clear(&mut target, BG);
+    painter.paint_shapes(&mut target, &shape_ctx, vec![shape]);
+
+    let row0 = galley.rows[0].rect().translate(pos.to_vec2());
+    let row2 = galley.rows[2].rect().translate(pos.to_vec2());
+    let row_pixels = |rect: Rect| -> Vec<u32> {
+        let y0 = rect.min.y.floor().max(0.0) as usize;
+        let y1 = rect.max.y.ceil().min(h as f32) as usize;
+        let x0 = rect.min.x.floor().max(0.0) as usize;
+        let x1 = rect.max.x.ceil().min(w as f32) as usize;
+        let mut out = Vec::new();
+        for y in y0..y1 {
+            out.extend_from_slice(&buf[y * w as usize + x0..y * w as usize + x1]);
+        }
+        out
+    };
+    let bg_packed = pack_rgb(BG.r(), BG.g(), BG.b());
+    let first_a = row_pixels(row0);
+    let trailing_a = row_pixels(row2);
+    assert!(
+        first_a.iter().any(|&px| px != bg_packed),
+        "row 0 'A' must have painted pixels"
+    );
+    assert_eq!(
+        trailing_a, first_a,
+        "trailing red 'A' must match row 0 after fallback curve ring eviction"
+    );
 }

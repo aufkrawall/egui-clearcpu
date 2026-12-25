@@ -244,25 +244,31 @@ fn blit_rect(
         return;
     }
     let solid_packed = pack_rgb(sr, sg, sb);
-    let atlas_w = atlas.width as i32;
-    let atlas_h = atlas.height as i32;
+    let x0_i64 = i64::from(x0);
+    let u0_i64 = i64::from(u0);
+    let y0_i64 = i64::from(y0);
+    let v0_i64 = i64::from(v0);
 
-    // Clamp horizontal range against atlas boundaries once for the entire glyph.
-    let x_start = bounds.min_x.max(x0 - u0);
-    let x_end = bounds.max_x.min(x0 - u0 + atlas_w);
-    if x_start >= x_end {
+    // Clamp horizontal and vertical ranges in `i64` against atlas boundaries once for the
+    // entire glyph so extreme coordinates cannot overflow `i32` subtractions.
+    let x_start_i64 = i64::from(bounds.min_x).max(x0_i64 - u0_i64);
+    let x_end_i64 = i64::from(bounds.max_x).min(x0_i64 - u0_i64 + atlas.width as i64);
+    if x_start_i64 >= x_end_i64 {
         return;
     }
-    let count = (x_end - x_start) as usize;
-    let src_x = (u0 + (x_start - x0)) as usize;
-    let dst_x0 = x_start as usize;
-    let dst_x1 = x_end as usize;
+    let count = (x_end_i64 - x_start_i64) as usize;
+    let src_x = (u0_i64 + (x_start_i64 - x0_i64)) as usize;
+    let dst_x0 = x_start_i64 as usize;
+    let dst_x1 = x_end_i64 as usize;
 
-    let y_start = bounds.min_y.max(y0 - v0);
-    let y_end = bounds.max_y.min(y0 - v0 + atlas_h);
-    if y_start >= y_end {
+    let y_start_i64 = i64::from(bounds.min_y).max(y0_i64 - v0_i64);
+    let y_end_i64 = i64::from(bounds.max_y).min(y0_i64 - v0_i64 + atlas.height as i64);
+    if y_start_i64 >= y_end_i64 {
         return;
     }
+    let y_start = y_start_i64 as i32;
+    let y_end = y_end_i64 as i32;
+    let src_y0 = (v0_i64 + (y_start_i64 - y0_i64)) as usize;
 
     if !subpixel.is_off() {
         let swaps_rb = subpixel.swaps_rb();
@@ -270,8 +276,8 @@ fn blit_rect(
             if curves.is_achromatic() {
                 let lut = &curves.lcd_tables()[0];
                 let s = u32::from(sr);
-                for y in y_start..y_end {
-                    let src_start = ((v0 + (y - y0)) as usize) * atlas.width + src_x;
+                for (row_idx, y) in (y_start..y_end).enumerate() {
+                    let src_start = (src_y0 + row_idx) * atlas.width + src_x;
                     let src_slice = &atlas.pixels[src_start..src_start + count];
                     let Some(dst_row) = target.row_mut(y as u32) else {
                         continue;
@@ -304,8 +310,8 @@ fn blit_rect(
                     }
                 }
             } else {
-                for y in y_start..y_end {
-                    let src_start = ((v0 + (y - y0)) as usize) * atlas.width + src_x;
+                for (row_idx, y) in (y_start..y_end).enumerate() {
+                    let src_start = (src_y0 + row_idx) * atlas.width + src_x;
                     let src_slice = &atlas.pixels[src_start..src_start + count];
                     let Some(dst_row) = target.row_mut(y as u32) else {
                         continue;
@@ -333,8 +339,8 @@ fn blit_rect(
             }
         } else {
             // Translucent LCD text (`ca < 255`).
-            for y in y_start..y_end {
-                let src_start = ((v0 + (y - y0)) as usize) * atlas.width + src_x;
+            for (row_idx, y) in (y_start..y_end).enumerate() {
+                let src_start = (src_y0 + row_idx) * atlas.width + src_x;
                 let src_slice = &atlas.pixels[src_start..src_start + count];
                 let Some(dst_row) = target.row_mut(y as u32) else {
                     continue;
@@ -362,8 +368,8 @@ fn blit_rect(
         let src_r = u32::from(cr);
         let src_g = u32::from(cg);
         let src_b = u32::from(cb);
-        for y in y_start..y_end {
-            let src_start = ((v0 + (y - y0)) as usize) * atlas.width + src_x;
+        for (row_idx, y) in (y_start..y_end).enumerate() {
+            let src_start = (src_y0 + row_idx) * atlas.width + src_x;
             let src_slice = &atlas.pixels[src_start..src_start + count];
             let Some(dst_row) = target.row_mut(y as u32) else {
                 continue;
@@ -401,8 +407,8 @@ fn blit_rect(
             }
         }
     } else {
-        for y in y_start..y_end {
-            let src_start = ((v0 + (y - y0)) as usize) * atlas.width + src_x;
+        for (row_idx, y) in (y_start..y_end).enumerate() {
+            let src_start = (src_y0 + row_idx) * atlas.width + src_x;
             let src_slice = &atlas.pixels[src_start..src_start + count];
             let Some(dst_row) = target.row_mut(y as u32) else {
                 continue;

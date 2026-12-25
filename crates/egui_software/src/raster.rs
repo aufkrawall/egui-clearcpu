@@ -125,6 +125,12 @@ fn triangle_impl(
         return;
     }
 
+    if v.iter()
+        .any(|vert| !vert.x.is_finite() || !vert.y.is_finite())
+    {
+        return;
+    }
+
     // Reject triangles clearly outside the scissor before fixed-point setup and orient2d.
     let min_fx = v[0].x.min(v[1].x).min(v[2].x);
     let max_fx = v[0].x.max(v[1].x).max(v[2].x);
@@ -194,7 +200,7 @@ fn triangle_impl(
     // Fast path: uniform untextured geometry (chart area fills, line strokes, polygons).
     if texture.is_none() && v[0].color == v[1].color && v[1].color == v[2].color {
         let color = v[0].color;
-        if color.a() == 0 {
+        if color == Color32::TRANSPARENT {
             return;
         }
         if color.a() == 255 {

@@ -177,6 +177,49 @@ fn skipping_the_present_of_an_unchanged_frame_stays_exact() {
     run_ring(3, 12, false);
 }
 
+/// Regression test: if a frame with real changes is painted and then dropped via
+/// `forget_unpresented_frame` (e.g. a failed present), the next frame with the same
+/// shapes must still repaint the unpresented changes into the target buffer rather than
+/// computing zero damage against stale `tile_hashes`.
+#[test]
+fn forgetting_a_dirty_unpresented_frame_repaints_the_next_frame_accurately() {
+    let mut painter = painter();
+    let mut buf0 = vec![0u32; (W * H) as usize];
+    let mut buf1 = vec![0u32; (W * H) as usize];
+
+    // Frame 0 presented into buf0 (now age 1).
+    {
+        let mut target = Target::new(&mut buf0, W, H).expect("target");
+        painter.paint_shapes_damaged_aged(&mut target, &ctx(), frame(0), BG, true, 0);
+    }
+    assert_eq!(buf0, reference(0));
+
+    // Frame 1 (dirty) painted into buf1, then its present fails -> forgotten.
+    {
+        let mut target = Target::new(&mut buf1, W, H).expect("target");
+        let stats = painter.paint_shapes_damaged_aged(&mut target, &ctx(), frame(1), BG, false, 0);
+        assert!(stats.dirty_tiles > 0);
+        painter.forget_unpresented_frame();
+    }
+
+    // Next attempt paints Frame 1 into buf0 (still age 1, holding Frame 0).
+    // Without invalidating `tile_hashes` on non-empty forget, this would paint 0 tiles
+    // and leave buf0 stuck on Frame 0.
+    {
+        let mut target = Target::new(&mut buf0, W, H).expect("target");
+        let stats = painter.paint_shapes_damaged_aged(&mut target, &ctx(), frame(1), BG, false, 1);
+        assert!(
+            stats.dirty_tiles > 0,
+            "dropped dirty delta must be repainted"
+        );
+    }
+    assert_eq!(
+        buf0,
+        reference(1),
+        "buffer must hold frame 1 after recovering from an unpresented dirty frame"
+    );
+}
+
 /// A buffer older than the record reaches is repainted in full, not guessed at.
 #[test]
 fn a_buffer_older_than_the_record_is_painted_in_full() {

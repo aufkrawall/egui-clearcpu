@@ -334,7 +334,15 @@ impl DamageTracker {
     /// aged and none lacks its changes.
     pub(crate) fn forget_last_frame(&mut self) {
         if let Some(buf) = self.history.pop_front() {
+            let had_changes = buf.iter().any(|&w| w != 0);
             self.history_pool.push(buf);
+            if had_changes {
+                // `tile_hashes` already moved to the unpresented frame and older history
+                // entries may have been evicted, so diffing against it on the next frame
+                // would miss the unpresented changes. Force a full repaint instead.
+                self.last_key = None;
+                self.clear_history();
+            }
         }
     }
 }
@@ -538,9 +546,7 @@ fn shape_pixel_bounds(
     match &clipped.shape {
         Shape::Noop | Shape::Vec(_) => PixelRect::NOTHING,
         Shape::Rect(r) => {
-            if in_place
-                && let Some(fast) = span::fast_rect(r, ppp, ctx.options.round_rects_to_pixels)
-            {
+            if in_place && let Some(fast) = span::fast_rect(r, ppp, &ctx.options) {
                 return fast.intersect(clip);
             }
             if r.fill == Color32::TRANSPARENT && r.stroke.is_empty() && r.brush.is_none() {

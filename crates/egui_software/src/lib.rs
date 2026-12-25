@@ -549,7 +549,7 @@ impl Painter {
             // A plain pixel-aligned rect is a span fill, not geometry.
             let fast_rect = match &clipped.shape {
                 Shape::Rect(r) if in_place => {
-                    span::fast_rect(r, ctx.pixels_per_point, ctx.options.round_rects_to_pixels)
+                    span::fast_rect(r, ctx.pixels_per_point, &ctx.options)
                 }
                 _ => None,
             };
@@ -564,11 +564,9 @@ impl Painter {
 
             // An axis-aligned non-font-atlas textured rect (e.g. process/UI icons).
             let fast_textured = match &clipped.shape {
-                Shape::Rect(r) if in_place && fast_rect.is_none() => span::fast_textured_rect(
-                    r,
-                    ctx.pixels_per_point,
-                    ctx.options.round_rects_to_pixels,
-                ),
+                Shape::Rect(r) if in_place && fast_rect.is_none() => {
+                    span::fast_textured_rect(r, ctx.pixels_per_point, &ctx.options)
+                }
                 _ => None,
             };
 
@@ -936,6 +934,9 @@ impl Painter {
                             resolve(base + 2, false),
                             resolve(base + 3, false),
                         ];
+                        // Fallback blitting mutates `self.curves` and can evict the slot
+                        // stored in `cached_color`.
+                        cached_color = None;
                         if text::blit_quad(
                             target,
                             clip,
@@ -955,6 +956,7 @@ impl Painter {
                     resolve(idx[1], true),
                     resolve(idx[2], true),
                 ];
+                cached_color = None;
                 raster::triangle_text(target, clip, vertices, atlas, &mut self.curves);
             }
         }
@@ -1069,7 +1071,7 @@ fn uncovered_clear_rect(
         if clipped.transform_after_tessellation == TSTransform::IDENTITY
             && let Shape::Rect(r) = &clipped.shape
             && r.fill.a() == 255
-            && span::fast_rect(r, ctx.pixels_per_point, ctx.options.round_rects_to_pixels).is_some()
+            && span::fast_rect(r, ctx.pixels_per_point, &ctx.options).is_some()
         {
             // For an in-place `fast_rect`, `damage::shape_pixel_bounds` computed `sb` as
             // `fast.intersect(clip)`, so `sb` is the exact pixel rect written opaquely.

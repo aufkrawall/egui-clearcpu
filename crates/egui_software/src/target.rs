@@ -121,7 +121,7 @@ impl<'a> Target<'a> {
             && max_y == self.height
             && self.stride == self.width
         {
-            let total = (self.width * self.height) as usize;
+            let total = (self.width as usize) * (self.height as usize);
             self.pixels[..total].fill(bgrx);
             return;
         }
