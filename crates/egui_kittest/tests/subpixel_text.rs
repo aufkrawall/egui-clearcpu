@@ -862,7 +862,7 @@ fn cpu_and_gpu_match_on_dark_and_light_surfaces() {
                                     gpu.save(dir.join(format!("{stem}-gpu.png"))).ok();
                                 }
                                 failures.push(format!(
-                                    "{what} {row_label}: max_diff={} at ({},{}) cpu={:?}                                      gpu={:?}, mean_diff={:.3}",
+                                    "{what} {row_label}: max_diff={} at ({},{}) cpu={:?} gpu={:?}, mean_diff={:.3}",
                                     d.max, d.worst.0, d.worst.1, d.worst.2, d.worst.3, d.mean
                                 ));
                             }

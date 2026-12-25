@@ -5,7 +5,6 @@ use core::{num::NonZeroU64, ops::Range};
 use std::borrow::Cow;
 
 use ahash::HashMap;
-use bytemuck::Zeroable as _;
 use epaint::{PaintCallbackInfo, Primitive, Vertex, emath::NumExt as _};
 
 use wgpu::util::DeviceExt as _;
@@ -379,31 +378,26 @@ impl Renderer {
     ) -> Self {
         profiling::function_scope!();
 
+        let initial_uniform = UniformBuffer {
+            screen_size_in_points: [0.0, 0.0],
+            dithering: u32::from(options.dithering),
+            predictable_texture_filtering: u32::from(options.predictable_texture_filtering),
+            subpixel_order: subpixel_order_code(epaint::text::SubpixelMode::Off),
+            text_contrast: 0.0,
+            text_grayscale_contrast: -1.0,
+            font_atlas: 0,
+            text_gamma_ratios: [0.0; 4],
+        };
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("egui_uniform_buffer"),
-            contents: bytemuck::cast_slice(&[UniformBuffer {
-                screen_size_in_points: [0.0, 0.0],
-                dithering: u32::from(options.dithering),
-                predictable_texture_filtering: u32::from(options.predictable_texture_filtering),
-                subpixel_order: subpixel_order_code(epaint::text::SubpixelMode::Off),
-                text_contrast: 0.0,
-                text_grayscale_contrast: -1.0,
-                font_atlas: 0,
-                text_gamma_ratios: [0.0; 4],
-            }]),
+            contents: bytemuck::cast_slice(&[initial_uniform]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let font_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("egui_font_uniform_buffer"),
             contents: bytemuck::cast_slice(&[UniformBuffer {
-                screen_size_in_points: [0.0, 0.0],
-                dithering: u32::from(options.dithering),
-                predictable_texture_filtering: u32::from(options.predictable_texture_filtering),
-                subpixel_order: subpixel_order_code(epaint::text::SubpixelMode::Off),
-                text_contrast: 0.0,
-                text_grayscale_contrast: -1.0,
                 font_atlas: 1,
-                text_gamma_ratios: [0.0; 4],
+                ..initial_uniform
             }]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -530,8 +524,8 @@ impl Renderer {
                 capacity: INDEX_BUFFER_START_CAPACITY,
             },
             uniform_buffer,
-            // Buffers on wgpu are zero initialized, so this is indeed its current state!
-            previous_uniform_buffer_content: UniformBuffer::zeroed(),
+            // Matches the exact initial contents uploaded to `uniform_buffer` above.
+            previous_uniform_buffer_content: initial_uniform,
             uniform_bind_group,
             font_uniform_buffer,
             font_uniform_bind_group,

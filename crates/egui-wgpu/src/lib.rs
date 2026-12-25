@@ -16,10 +16,6 @@
 #![doc = document_features::document_features!()]
 //!
 
-// CLEARCPU: wgpu 30's types exceed the default limit of 128 when rustc proves that they are
-// `Send` and `Sync`. Newer compilers warn about that and will reject it:
-// https://github.com/rust-lang/rust/issues/159228
-
 pub use wgpu;
 
 /// Low-level painting of [`egui`](https://github.com/emilk/egui) on [`wgpu`].

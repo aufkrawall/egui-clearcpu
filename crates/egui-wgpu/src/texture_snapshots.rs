@@ -72,40 +72,44 @@ pub(crate) struct TextureSnapshots {
 }
 
 impl TextureSnapshots {
+    pub(crate) fn record_set(&mut self, id: epaint::TextureId, image_delta: &epaint::ImageDelta) {
+        if id == epaint::TextureId::default() {
+            self.font_atlas_options = Some(image_delta.options);
+            return;
+        }
+        match self.textures.entry(id) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().update(image_delta);
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                if image_delta.is_whole() {
+                    entry.insert(TextureSnapshot::new(image_delta));
+                } else {
+                    log::warn!("Cannot replay partial texture update for unallocated {id:?}");
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_free(&mut self, id: epaint::TextureId) {
+        if id == epaint::TextureId::default() {
+            self.font_atlas_options = None;
+        } else {
+            self.textures.remove(&id);
+        }
+    }
+
+    #[cfg(test)]
     #[expect(clippy::iter_over_hash_type)]
     pub(crate) fn record(&mut self, delta: &epaint::textures::TexturesDelta) {
-        let font_id = epaint::TextureId::default();
         for (id, image_deltas) in &delta.set {
-            if *id == font_id {
-                if let Some(last) = image_deltas.last() {
-                    self.font_atlas_options = Some(last.options);
-                }
-                continue;
-            }
             for image_delta in image_deltas {
-                match self.textures.entry(*id) {
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        entry.get_mut().update(image_delta);
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        if image_delta.is_whole() {
-                            entry.insert(TextureSnapshot::new(image_delta));
-                        } else {
-                            log::warn!(
-                                "Cannot replay partial texture update for unallocated {id:?}"
-                            );
-                        }
-                    }
-                }
+                self.record_set(*id, image_delta);
             }
         }
 
         for id in &delta.free {
-            if *id == font_id {
-                self.font_atlas_options = None;
-            } else {
-                self.textures.remove(id);
-            }
+            self.record_free(*id);
         }
     }
 
@@ -273,5 +277,21 @@ mod tests {
         deltas.clear();
         assert_eq!(snapshots.font_atlas_options, None);
         assert!(!snapshots.ids().any(|id| id == font_id));
+    }
+
+    #[test]
+    fn texture_snapshots_split_set_and_free_stay_in_sync_across_skipped_frames() {
+        let id = epaint::TextureId::Managed(7);
+        let mut snapshots = TextureSnapshots::default();
+        let full = ImageDelta::full(
+            ColorImage::filled([2, 2], Color32::WHITE),
+            epaint::textures::TextureOptions::NEAREST,
+        );
+        // Simulate uploading `set`, returning early before `free` runs (e.g. skipped swapchain
+        // frame), and only recording `free` on the next frame when `free` actually drains.
+        snapshots.record_set(id, &full);
+        assert!(snapshots.textures.contains_key(&id));
+        snapshots.record_free(id);
+        assert!(!snapshots.textures.contains_key(&id));
     }
 }

@@ -677,11 +677,21 @@ impl Painter {
 
         if self.render_state.is_none() {
             // Only to pick a matching adapter and format. It has no swapchain yet.
-            let surface = match self.create_topmost_surface(window) {
-                Some((surface, _visual)) => surface,
-                None => self.instance.create_surface(Arc::clone(window))?,
-            };
-            self.ensure_render_state(&surface).await?;
+            // Mirror `add_window_surface`: if no adapter can present to the topmost surface,
+            // fall back to probing with a normal surface.
+            if let Some((surface, _visual)) = self.create_topmost_surface(window) {
+                if let Err(err) = self.ensure_render_state(&surface).await {
+                    log::warn!(
+                        "No wgpu adapter can present egui above child windows during prepare \
+                         ({err}); falling back to a normal surface"
+                    );
+                    let surface = self.instance.create_surface(Arc::clone(window))?;
+                    self.ensure_render_state(&surface).await?;
+                }
+            } else {
+                let surface = self.instance.create_surface(Arc::clone(window))?;
+                self.ensure_render_state(&surface).await?;
+            }
         }
         if let Some(render_state) = &self.render_state {
             render_state
@@ -908,11 +918,13 @@ impl Painter {
             surface_state.needs_reconfigure = false;
         }
 
-        let (wgpu::CurrentSurfaceTexture::Success(frame)
-        | wgpu::CurrentSurfaceTexture::Suboptimal(frame)) =
-            surface_state.surface.get_current_texture()
-        else {
-            return false;
+        let frame = match surface_state.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                surface_state.needs_reconfigure = true;
+                frame
+            }
+            _ => return false,
         };
 
         let mut encoder = render_state
@@ -1146,10 +1158,6 @@ impl Painter {
             return vsync_sec;
         }
 
-        // egui emits each texture change once. Record the resulting full images before
-        // draining the deltas so a later renderer recreation can restore them.
-        self.texture_snapshots.record(textures_delta);
-
         let Some(render_state) = self.render_state.as_mut() else {
             return vsync_sec;
         };
@@ -1192,6 +1200,9 @@ impl Painter {
             #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
             for (id, image_deltas) in textures_delta.set.drain() {
                 for image_delta in image_deltas {
+                    // Record each texture upload as it is drained so early returns cannot
+                    // desynchronize `texture_snapshots` from `renderer`.
+                    self.texture_snapshots.record_set(id, &image_delta);
                     renderer.update_texture(
                         &render_state.device,
                         &render_state.queue,
@@ -1411,6 +1422,7 @@ impl Painter {
             let mut renderer = render_state.renderer.write();
             #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
             for id in textures_delta.free.drain() {
+                self.texture_snapshots.record_free(id);
                 renderer.free_texture(&id);
             }
         }
