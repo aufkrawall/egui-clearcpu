@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -41,7 +42,18 @@ SOFTWARE = [
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--fix", action="store_true", help="format instead of checking the format")
+    parser.add_argument("--low-write", action="store_true",
+                        help="skip incremental caches for extra feature and wasm checks")
+    parser.add_argument(
+        "--telemetry", nargs="?", const="basic", choices=("basic", "sizes"),
+        help="measure elapsed time and writes, add =sizes to scan target growth per step",
+    )
     args = parser.parse_args()
+    metrics = None
+    if args.telemetry:
+        from build_metrics import Metrics
+
+        metrics = Metrics(ROOT / "target" if args.telemetry == "sizes" else None)
 
     cargo = shutil.which("cargo") or shutil.which("cargo", path=str(Path.home() / ".cargo" / "bin"))
     if cargo is None:
@@ -108,8 +120,13 @@ def main() -> int:
     failed = []
     for name, command in steps:
         print(f"==> {name}: cargo {' '.join(command)}", flush=True)
-        if subprocess.run([cargo, *command], cwd=ROOT, env=env).returncode != 0:
-            failed.append(name)
+        extra_check = command[0] == "check" or (
+            command[0] == "clippy" and ("--features" in command or "--all-features" in command)
+        )
+        step_env = dict(env, CARGO_INCREMENTAL="0") if args.low_write and extra_check else env
+        with metrics.stage(name) if metrics else nullcontext():
+            if subprocess.run([cargo, *command], cwd=ROOT, env=step_env).returncode != 0:
+                failed.append(name)
 
     if failed:
         print(f"FAILED: {', '.join(failed)}", file=sys.stderr)

@@ -3,6 +3,15 @@
 Changes of this fork relative to upstream egui. Upstream's own changes are in
 [CHANGELOG.md](CHANGELOG.md). Tags are named `<egui release>-clearcpu.<n>`.
 
+## Unreleased
+
+### Improved
+
+- **Development builds:** Smaller debug records and two shared integration test binaries reduce
+  disk writes and linking work. Use `--test suite` with a module filter for individual suites.
+  The gate supports optional build measurements and reduced-write checks. A separate cache tool
+  previews old incremental builds before pruning.
+
 ## 0.38.1-clearcpu.8 - 2026-12-25
 
 ### Fixed

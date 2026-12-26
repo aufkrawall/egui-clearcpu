@@ -175,7 +175,7 @@ UI, builds the popup with a clean target slot, then discards any unconsumed popu
 request before returning to the surrounding content closure. A `ScrollArea` inside the popup
 still consumes its own requests normally. This prevents row context menus from moving the
 underlying virtualized list while keeping intentional outer scroll requests intact
-(`crates/egui/tests/popup_scroll.rs`).
+(`crates/egui/tests/suite/popup_scroll.rs`).
 
 Keep it until upstream provides equivalent popup/scroll-area separation. The Menu key that used to
 be added here is upstream now, as `Key::Menu`.
@@ -280,7 +280,7 @@ Plain oversight-style accessors, plausibly upstreamable. **Coverage:** exercised
 | `crates/eframe/src/native/software_integration.rs` | uses `paint_shapes_damaged`, forces full paint/present when `!has_presented_once \|\| !presented_while_visible \|\| buffer.age() != 1` where `age()` is `softbuffer::Buffer::age()` on X11/Wayland and the DIB's presented flag on Win32, re-presents immediately once `post_rendering` reveals the initially hidden window, skips `present` when 0 tiles are dirty, calls `present_with_damage` for partial updates, records `SoftwareFrameStats` | eliminates full-window `BitBlt`s when idle or partially damaged while preventing white unblitted tiles on startup/tray-restore/un-occlude |
 | `crates/eframe/src/lib.rs`, `src/native/mod.rs` | `SoftwareFrameStats`, `software_frame_stats_take()` (stubbed when `software` feature is off) | exposes pass/paint/present timings and tile-damage counts for an app's own diagnostics |
 
-**Coverage:** `egui_software`'s `damage::tests` (zero-damage identical frames, single-row change partial damage matching full paint bit-for-bit, draw-order swap detection, disjoint tile merging, in-bounds/disjoint rects at a non-tile-multiple size, frame-key invalidation for every render option, texture-patch invalidation), `texture.rs`'s atlas-slot tests (a fresh glyph slot keeps the generation, a rewritten live texel bumps it), `tests/text.rs`'s `rewriting_a_live_atlas_texel_dirties_the_text_tiles` (a real `egui` atlas, patched under an unchanged galley, must damage the text tiles), `eframe`'s `should_force_full_paint`/`rects_to_present`/`a_two_buffer_ring_always_needs_a_full_paint` tests, and, in TaskMan, `render_snapshot::tests::damaged_repaint_matches_full_paint_on_real_widgets` (real `tablekit`/`chart`/`icons` widgets).
+**Coverage:** `egui_software`'s `damage::tests` (zero-damage identical frames, single-row change partial damage matching full paint bit-for-bit, draw-order swap detection, disjoint tile merging, in-bounds/disjoint rects at a non-tile-multiple size, frame-key invalidation for every render option, texture-patch invalidation), `texture.rs`'s atlas-slot tests (a fresh glyph slot keeps the generation, a rewritten live texel bumps it), `tests/suite/text.rs`'s `rewriting_a_live_atlas_texel_dirties_the_text_tiles` (a real `egui` atlas, patched under an unchanged galley, must damage the text tiles), `eframe`'s `should_force_full_paint`/`rects_to_present`/`a_two_buffer_ring_always_needs_a_full_paint` tests, and, in TaskMan, `render_snapshot::tests::damaged_repaint_matches_full_paint_on_real_widgets` (real `tablekit`/`chart`/`icons` widgets).
 
 **Buffer identity is the whole contract, and only the surface knows it.** `DamageTracker`
 compares *shapes*; it cannot know whether the pixels it deliberately left alone still exist
@@ -346,7 +346,7 @@ in TaskMan, `fit_rect_keeps_windows_fully_inside_the_desktop` and `screen_repair
 A wheel event without a movement does not repaint, unless it starts or ends a gesture.
 `wheel_repaint_stats_take` counts the decisions.
 
-**Coverage:** `input_pacing.rs`, `input_state` and `crates/egui/tests/wheel_pacing.rs`.
+**Coverage:** `input_pacing.rs`, `input_state` and `crates/egui/tests/suite/wheel_pacing.rs`.
 
 ### 15. `egui-wgpu` + software fallback: dual-source LCD text
 
@@ -426,7 +426,7 @@ comes late, those look like a second, delayed scroll.
 | `crates/egui/src/input_state/mod.rs` | `wheel_smoothing_dt`: the smoothing uses the measured time instead of the predicted one, except in the first frame of a notch | The frames are requested with a delay, so `stable_dt` hides that they came late. |
 
 **Coverage:** `wheel_state::smoothing_tests` for several refresh rates, late frames, and
-`crates/egui/tests/wheel_pacing.rs`.
+`crates/egui/tests/suite/wheel_pacing.rs`.
 
 ### 18. `eframe`: frame-clock the CPU renderer on Wayland
 
@@ -476,7 +476,7 @@ telemetry tick included.
 | `crates/egui_software/src/{lib.rs,span.rs,raster.rs,text.rs,curves.rs,math.rs,target.rs,texture.rs}` | `paint_shapes_damaged_aged` (with clear-elision via leading opaque `fast_rect` strip subtraction) and `forget_unpresented_frame`; shared libm-free rounding helpers (`math.rs`); persistent `Tessellator` and scratch buffer reuse; fast paths for axis-aligned integer-width `LineSegment`s, axis-aligned non-atlas textured rects (1:1 and scanline-hoisted), and rounded/stroked rect interior splits; 4-pixel auto-vectorizable SWAR integer span blending (shared by `span::fill` and translucent uniform triangles); hoisted per-run text curve lookup, direct 4-vertex glyph quad scanning, single-table achromatic LCD blending, and divide-free integer grayscale blending. | Eliminates redundant 15 MB clears, libm `roundf`/`floorf`/`ceilf` calls, per-frame tessellator/scratch allocations, triangle overhead on icons/dividers/rounded cards, and per-glyph curve/float blending overhead while preserving parity with the tessellator. |
 | `crates/eframe/src/native/software_integration.rs` | Passes the buffer age; `should_force_full_paint` forces full only for age 0. An unchanged frame on a visible Wayland window is committed with a 1×1 damage rect; any frame that is not presented calls `forget_unpresented_frame`. | Without the token commit, a repaint request that changes no pixel got no frame callback and spun the loop (the scroll probe hit ~3,500 fps). |
 
-**Coverage:** `tests/buffer_age.rs` simulates 2- and 3-buffer rings (softbuffer's
+**Coverage:** `tests/suite/buffer_age.rs` simulates 2- and 3-buffer rings (softbuffer's
 aging rule), with unchanged frames presented and skipped, and requires every
 presented buffer to equal a full repaint bit for bit. The 2-buffer test also
 requires the steady-state frames to be partial. Measured (headless sway, 4K at 1.5×):
@@ -496,7 +496,7 @@ draws raw coverage. With the variant off, grayscale output is byte-identical to 
 | `crates/epaint/src/image.rs` | `AtBlend` variant | |
 | `crates/epaint/src/text/{mod.rs,font_face.rs}` | `text_grayscale_contrast`; exact curves (`flatten_curves`) under `AtBlend` | Windows has a separate contrast for grayscale text |
 | `crates/egui/src/style/visuals.rs` | destructures the new `TextOptions` field | exhaustive pattern |
-| `crates/egui_software/src/{curves.rs,text.rs,raster.rs,lib.rs,damage.rs}` | **new** `TextCurves`: tables for the last 16 text colors, and direct evaluation for interpolated colors; `Painter::set_text_options`; the parameters are part of `FrameKey` | Blit and triangle paths stay in agreement (`tests/text.rs`), a new parameter repaints |
+| `crates/egui_software/src/{curves.rs,text.rs,raster.rs,lib.rs,damage.rs}` | **new** `TextCurves`: tables for the last 16 text colors, and direct evaluation for interpolated colors; `Painter::set_text_options`; the parameters are part of `FrameKey` | Blit and triangle paths stay in agreement (`tests/suite/text.rs`), a new parameter repaints |
 | `crates/egui-wgpu/src/{egui.wgsl,egui_lcd.wgsl,renderer.rs}` | `corrected_text_alpha`, used by the LCD shader and by `gray_text_texel` in `fs_main_*`; the font atlas is drawn with a second uniform bind group whose `font_atlas` flag is 1 (no extra pipeline) | The shader must tell glyph coverage from user textures; a third pipeline would cost startup compile time |
 | `crates/egui_glow/src/{painter.rs,shader/fragment.glsl}` | the same formula for grayscale text, set per mesh (only for `TextureId::default()`), `Painter::set_text_options` | OpenGL draws the same weight |
 | `crates/egui_glow/{tests/grayscale_text.rs,Cargo.toml}` | **new, manual** — the Glow shader against `egui_software` in a hidden window's context: GLSL 1.20 and 1.40, dithering on and off, 1.0-2.0 `ppp`; dev-dependencies for it | Glow has no wgpu test renderer |
@@ -505,7 +505,7 @@ draws raw coverage. With the variant off, grayscale output is byte-identical to 
 
 **Coverage:** `epaint` tests the formula against values measured from Direct2D, and the coverage of
 round glyphs against an eight times larger one. `egui_software` covers the tables, the cache and the
-damage key; `tests/text.rs` `identical_with_the_grayscale_alpha_correction`; `egui-wgpu` uniform
+damage key; `tests/suite/text.rs` `identical_with_the_grayscale_alpha_correction`; `egui-wgpu` uniform
 layout and Naga validation; the manual hardware suite. On sRGB targets the ordinary pipeline blends
 every fill in linear space, so grayscale text there is reported but not bounded. A second manual test
 (`egui_glow`'s `grayscale_text`) compares the Glow shader.
@@ -536,7 +536,7 @@ the swapchain path need a display server and have no automated test.
 The colors are the same: the tessellator and the CPU painter multiply with the same function, after
 they resolved the fallback and override colors.
 
-**Coverage:** `crates/egui_software/tests/faded_text.rs` compares the tessellated vertices with the
+**Coverage:** `crates/egui_software/tests/suite/faded_text.rs` compares the tessellated vertices with the
 old way, and checks that a static frame with faded text repaints nothing.
 
 ### 25. `epaint` + `egui`: allocation-free galley cache hits, reusable glyph raster scratch, lock-free AccessKit checks
@@ -550,6 +550,13 @@ old way, and checks that a static frame with faded text repaints nothing.
 **Coverage:** `galley_cache::tests::hash_simple_job_matches_layout_job_simple`,
 `subpixel::tests::filter_rgba_alpha_row_matches_filter_row_bit_for_bit`,
 `context::tests::test_accesskit_enabled_atomic_mirror`, plus all existing `epaint`/`egui` tests.
+
+### 26. Reduce developer build I/O
+
+Keep line tables in the workspace dev profile (inherited by test), and group the fork's
+integration tests under each crate's `tests/suite/main.rs` to share the link step.
+Upstream tests outside those suites remain independent. Keep the optional gate flags
+and cache tools in `scripts/`, documented in `llm-wiki/build.md`.
 
 ## Rebase runbook
 
