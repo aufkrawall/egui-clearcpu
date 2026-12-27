@@ -475,8 +475,13 @@ mod platform_surface {
         }
 
         pub(super) fn pixels_mut(&mut self) -> &mut [u32] {
+            // CLEARCPU (#13): GDI may still hold the last present in its per-thread batch, and
+            // reads the bitmap only when it runs it. Windows requires this flush before the
+            // program touches the pixels; without it, that present could show this frame's.
+            // SAFETY: no preconditions.
+            unsafe { Gdi::GdiFlush() };
             // SAFETY: `pixels` points to `len` 32-bit pixels allocated by `CreateDIBSection` and
-            // exclusively borrowed via `&mut self`.
+            // exclusively borrowed via `&mut self`. GDI has no work left on them, as just ensured.
             unsafe { slice::from_raw_parts_mut(self.pixels.as_ptr(), self.len) }
         }
     }
