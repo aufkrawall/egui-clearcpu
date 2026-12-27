@@ -30,7 +30,6 @@ use core::{
     cell::RefCell,
     num::NonZeroU32,
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
 };
 use std::{rc::Rc, sync::Arc, time::Instant};
 
@@ -47,6 +46,7 @@ use crate::{
     App, AppCreator, CreationContext, NativeOptions, Result,
     native::{
         epi_integration::{self, EpiIntegration},
+        frame_pacer::FramePacer,
         winit_integration::{
             EventResult, PassMode, ResidencyAction, ResidencyTimer, UserEvent, WinitApp,
             create_egui_context, shows_views_below, sleep_if_invisible_or_minimized,
@@ -122,14 +122,6 @@ fn is_x11(window: &winit::window::Window) -> bool {
             RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)
         )
     })
-}
-
-/// CLEARCPU (#22): when the frame after one that started at `frame_start` may start,
-/// given the display's frame interval in seconds. An interval that is not a plausible
-/// duration paces nothing rather than stalling the window.
-fn next_frame_slot(frame_start: Instant, interval_secs: f32) -> Option<Instant> {
-    let interval = Duration::try_from_secs_f32(interval_secs).ok()?;
-    (!interval.is_zero() && interval <= Duration::from_secs(1)).then(|| frame_start + interval)
 }
 
 /// Whether an off-screen window runs only `App::logic` this frame.
@@ -920,9 +912,9 @@ struct SoftwareWinitRunning<'app> {
     /// Whether `App::ui` has run at all; see [`runs_logic_only`].
     ran_ui_once: bool,
 
-    /// The earliest start of the next frame where neither the present nor the
-    /// compositor paces frames (X11); see [`WinitApp::next_frame_due`].
-    next_frame_due: Option<Instant>,
+    /// Limits the frame rate where neither the present nor the compositor does
+    /// (Windows and X11); see [`WinitApp::postpone_frame`].
+    pacer: FramePacer,
 
     /// Whether the full buffer has been presented while the window was actually
     /// visible and unminimized. Frame 1 paints while hidden (before `post_rendering`
@@ -1134,7 +1126,7 @@ impl<'app> SoftwareWinitApp<'app> {
             residency: ResidencyTimer::default(),
             has_presented_once: false,
             ran_ui_once: false,
-            next_frame_due: None,
+            pacer: FramePacer::default(),
             presented_while_visible: false,
             logged_first_frame: false,
             pending_deltas: Default::default(),
@@ -1295,12 +1287,12 @@ impl SoftwareWinitRunning<'_> {
         // --- user code; holds no borrow of the surface ---
         let pass_start = Instant::now();
         self.ran_ui_once = true;
-        // CLEARCPU (#22): Wayland paces redraws by the frame callback, Windows by
-        // `WM_PAINT`. An X11 present returns at once and earns no callback, so back-to-back
-        // repaint requests (a drag, a fading scroll bar) ran as fast as the CPU allowed.
-        self.next_frame_due = is_x11(&self.window)
-            .then(|| next_frame_slot(pass_start, raw_input.predicted_dt))
-            .flatten();
+        // CLEARCPU (#22): Wayland paces redraws by the frame callback. A present on Windows
+        // or X11 returns at once and earns no callback, so back-to-back repaint requests (a
+        // spinner, a fading scroll bar) ran as fast as the CPU allowed.
+        let is_unpaced = cfg!(target_os = "windows") || is_x11(&self.window);
+        self.pacer
+            .on_frame_start(pass_start, is_unpaced.then_some(raw_input.predicted_dt));
         let full_output = self.integration.update(
             self.app.as_mut(),
             None::<&DeferredViewportUiCallback>,
@@ -1734,11 +1726,12 @@ impl WinitApp for SoftwareWinitApp<'_> {
         running.run_ui_and_paint(event_loop, mode)
     }
 
-    fn next_frame_due(&self, window_id: WindowId) -> Option<Instant> {
-        let running = self.running.as_ref()?;
-        (running.window.id() == window_id)
-            .then_some(running.next_frame_due)
-            .flatten()
+    fn postpone_frame(&mut self, window_id: WindowId, now: Instant) -> Option<Instant> {
+        let running = self.running.as_mut()?;
+        if running.window.id() != window_id {
+            return None;
+        }
+        running.pacer.postpone(&running.window, now)
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) -> Result<EventResult> {
@@ -1800,6 +1793,16 @@ impl WinitApp for SoftwareWinitApp<'_> {
                 .on_window_event(&running.window, &mut running.egui_winit, &event);
         let _ = consumed;
         let _ = event_loop;
+
+        // CLEARCPU (#22): only repaints that the app asks for wait for the next display
+        // refresh. `egui_winit` already limits the wheel and hovering, but not a drag. Its
+        // moves keep waiting on X11, which delivers them one by one; Windows merges those
+        // that arrive during a frame.
+        let is_x11_move = matches!(event, winit::event::WindowEvent::CursorMoved { .. })
+            && is_x11(&running.window);
+        if repaint && !is_x11_move {
+            running.pacer.on_input();
+        }
 
         // On Windows a resize is delivered synchronously while the user drags the frame.
         // Repainting on the next tick instead of now makes the content visibly lag behind
@@ -1885,13 +1888,8 @@ impl WinitApp for SoftwareWinitApp<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        buffer_allocation, next_frame_slot, rects_to_present, runs_logic_only,
-        should_force_full_paint,
-    };
-    use core::time::Duration;
+    use super::{buffer_allocation, rects_to_present, runs_logic_only, should_force_full_paint};
     use egui_software::PixelRect;
-    use std::time::Instant;
 
     #[test]
     fn a_window_hidden_from_the_start_stops_running_the_ui() {
@@ -1957,17 +1955,6 @@ mod tests {
         // Tiny and huge sizes do not overflow.
         assert_eq!(buffer_allocation(Some((1, 1)), (1, 1)), None);
         assert!(buffer_allocation(Some((u32::MAX - 1, 1)), (u32::MAX, 1)).is_some());
-    }
-
-    #[test]
-    fn unpaced_frames_wait_for_one_display_interval() {
-        let start = Instant::now();
-        let slot = next_frame_slot(start, 1.0 / 60.0).expect("a 60 Hz display paces frames");
-        let interval = slot - start;
-        assert!(interval > Duration::from_millis(16) && interval < Duration::from_millis(17));
-        for implausible in [0.0, -1.0, f32::NAN, f32::INFINITY, 5.0] {
-            assert_eq!(next_frame_slot(start, implausible), None);
-        }
     }
 
     #[test]

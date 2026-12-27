@@ -5,6 +5,8 @@ pub mod run;
 
 // CLEARCPU: the CPU renderer.
 #[cfg(feature = "software")]
+mod frame_pacer;
+#[cfg(feature = "software")]
 mod software_integration;
 #[cfg(feature = "software")]
 pub(crate) use software_integration::software_frame_stats_take;

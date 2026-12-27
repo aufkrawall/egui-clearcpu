@@ -264,10 +264,14 @@ pub trait WinitApp {
         mode: PassMode,
     ) -> crate::Result<EventResult>;
 
-    /// CLEARCPU (#22): the earliest time the next frame of `window_id` may start, for
-    /// a backend nothing else paces. `None` (the default) means the present itself or the
-    /// compositor's frame callback already paces the frames.
-    fn next_frame_due(&self, _window_id: WindowId) -> Option<std::time::Instant> {
+    /// CLEARCPU (#22): a repaint of `window_id` is due `now`. Returns a later time if it has
+    /// to wait, for a backend nothing else paces. `None` (the default) means the present itself
+    /// or the compositor's frame callback already paces the frames.
+    fn postpone_frame(
+        &mut self,
+        _window_id: WindowId,
+        _now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
         None
     }
 

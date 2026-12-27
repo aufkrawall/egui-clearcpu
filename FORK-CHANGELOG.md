@@ -5,6 +5,15 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 
 ## Unreleased
 
+### Improved
+
+- **CPU renderer, frame limit on Windows:** Animations such as a spinner or a fading scroll bar draw
+  one frame per display refresh instead of as many as the CPU allows. A spinner on a 144 Hz display
+  went from about 3,900 to 144 frames per second and no longer keeps a CPU core busy. Key presses,
+  clicks and other input are still shown at once.
+- **CPU renderer, input on X11:** The first frame after a key press, a click or a turn of the wheel no
+  longer waits for the next display refresh while something is animated.
+
 ## 0.38.1-clearcpu.10 - 2026-12-27
 
 ### Changed

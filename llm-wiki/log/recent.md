@@ -1,5 +1,16 @@
 # Recent Log
 
+## 2026-12-27 - Frame limit for the CPU renderer on Windows (unreleased)
+
+- `eframe` (`frame_pacer.rs`, #22): the X11 slot became `FramePacer` and now covers Windows. Input opens
+  the slot, so it no longer waits on X11 either (except a drag).
+- "Windows is paced by `WM_PAINT`" was wrong: a spinner ran at 3,900 fps on a 144 Hz display. Now
+  144 fps; key latency did not change (median 0.2 ms).
+- winit's `WaitUntil` does not fire in the message loop of a window move, resize or system menu. Without
+  the fallback `WM_TIMER`, an animation there dropped to the rate of other events. A margin below
+  one timer tick (15.6 ms) made that timer fire before the slot and gave 147 to 151 fps.
+- Not measured: X11, and other Windows versions than 11.
+
 ## 2026-12-27 - Developer build I/O change reverted (0.38.1-clearcpu.10)
 
 - 29c34c7b6 (line tables only in the dev profile, `tests/suite/`, `build_metrics.py`, `cargo_cache.py`)

@@ -10,6 +10,7 @@ Only what the fork adds or changes. `git diff --stat <base>..clearcpu` is the au
 | --- | --- |
 | `crates/egui_software/` | CPU rasterizer: text blits, rect/line/triangle fills, curves, damage tracking (`curves.rs`, `damage.rs`, `math.rs`, `raster.rs`, `span.rs`, `text.rs`) |
 | `crates/eframe/src/native/software_integration.rs` | eframe backend for it; adapted from `glow_integration.rs` |
+| `crates/eframe/src/native/frame_pacer.rs` | one frame per display refresh for the CPU renderer on Windows and X11 |
 | `crates/epaint/src/text/subpixel.rs` | sub-pixel modes, LCD filters, coverage filtering |
 | `crates/epaint/src/text/glyph_blend.rs` | shared DirectWrite-style gamma/contrast alpha correction |
 | `crates/egui-wgpu/src/egui_lcd.wgsl` | dual-source shader for LCD text |

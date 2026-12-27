@@ -514,12 +514,27 @@ every fill in linear space, so grayscale text there is reported but not bounded.
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/eframe/src/native/{winit_integration,run,software_integration}.rs` | `WinitApp::next_frame_due()` (default `None`); `check_redraw_requests` postpones a due repaint to it. The CPU renderer answers with its last frame's start plus `RawInput::predicted_dt` for an X11 window (`next_frame_slot`). | Wayland paces redraws by the frame callback (#18), Windows by `WM_PAINT`. An X11 software present returns at once and winit's `pre_present_notify` does nothing there, so back-to-back repaint requests (a drag, a fading scroll bar, a tooltip wait) ran uncapped. A repaint is delayed, never dropped, and an idle window's first frame is immediate. |
+| `crates/eframe/src/native/frame_pacer.rs` | **new**: `FramePacer` allows one frame per display refresh (`RawInput::predicted_dt`) on Windows and X11 | Wayland paces redraws by the frame callback (#18). On Windows and X11 a software present returns at once and winit's `pre_present_notify` does nothing, so continuous repaint requests (a spinner, a fading scroll bar, a tooltip wait) ran uncapped: a spinner drew 3,900 frames per second on a 144 Hz display and used a whole core. |
+| `crates/eframe/src/native/{winit_integration,run,software_integration}.rs` | `WinitApp::postpone_frame()` (default `None`); `check_redraw_requests` moves a due repaint to the time it returns. The CPU renderer asks its `FramePacer`, and tells it about input. | the call sites |
 | `crates/eframe/src/native/software_integration.rs` | `runs_logic_only()` with a `ran_ui_once` flag: a hidden **Wayland** window drops to `App::logic` after its first UI pass instead of after its first present. | #18 forbids a hidden Wayland window to present, so `has_presented_once` never became true and a start minimized to the tray ran the whole UI on every tick until it was first opened. |
 | `crates/egui-wgpu/src/winit.rs` | `on_window_resized` on Linux records the size and sets `needs_reconfigure`; the next paint configures. Painters with a depth or MSAA target keep the immediate path. | X11 can deliver several sizes between two frames, and each `Surface::configure` rebuilt the swapchain and waited for the GPU. |
 
-**Coverage:** unit tests for `next_frame_slot` and `runs_logic_only`. The event-loop wiring and
-the swapchain path need a display server and have no automated test.
+- A repaint is delayed, never dropped. The first frame of an idle window is immediate.
+- Input does not wait: a window event that repaints also opens the slot. The exception is a mouse
+  move on X11, because a drag there would paint every move. On Windows a drag is still unlimited
+  (#10).
+- The slots follow a timer, not the display's vertical blank, so this does not prevent tearing or
+  an occasional repeated frame.
+- While the user moves or resizes a window or has its system menu open, Windows runs its own
+  message loop and winit's `WaitUntil` never fires. Postponed frames would only appear with the
+  next event, so each one also starts a window timer as a fallback. Animations run at about 30
+  frames per second during that time.
+- macOS is not limited here; whether it needs it was not checked.
+
+**Coverage:** the tests in `frame_pacer.rs` run a spinner and a fade on a simulated clock and count
+the frames; `runs_logic_only` has a unit test. The event-loop wiring, the fallback timer and the
+swapchain path need a real window and have no automated test. On Windows they were measured with a
+temporary program: frame rate, key latency, and the frame rate during a window move.
 
 ### 23. `epaint`: `TexturesDelta` drop assert must not double-panic during unwind
 
