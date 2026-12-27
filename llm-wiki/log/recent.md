@@ -1,6 +1,6 @@
 # Recent Log
 
-## 2026-12-27 - Frame limit for the CPU renderer on Windows (unreleased)
+## 2026-12-27 - Frame limit for the CPU renderer on Windows (0.38.1-clearcpu.11)
 
 - `eframe` (`frame_pacer.rs`, #22): the X11 slot became `FramePacer` and now covers Windows. Input opens
   the slot, so it no longer waits on X11 either (except a drag).
