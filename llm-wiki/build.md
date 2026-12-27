@@ -2,32 +2,6 @@
 
 Last verified: 2026-12-25
 
-## Build I/O and local cache maintenance
-
-Add `--telemetry` to `python scripts/check_fork.py` for elapsed time and logical writes by the Windows
-process tree (including pipes, excluding work inside WSL). Use `--telemetry=sizes` to
-also measure the change in logical
-`target/` file sizes per command. The size scans count hardlinked names, exclude the
-Zig toolchain, add overhead outside the timer, and assume the default target directory.
-Missing counters report unavailable. Neither number measures SSD wear.
-Add `--low-write` for the additional Clippy feature variants and wasm check. This sets
-`CARGO_INCREMENTAL=0` only for those commands. Leave it off during frequent small edits
-where rechecking unchanged code can cost more time. Native builds and tests keep their caches.
-
-Run `python scripts/cargo_cache.py --days 14 --budget-gib 20` to preview older incremental
-directories, oldest first. Without a budget all eligible generations are listed. The inventory
-counts hardlinks once, reports versions and benchmark trees for manual review, and excludes
-`target/zig`. Add `--apply` after reviewing the dry run and stopping builds. The tool checks
-Cargo locks and timestamps again, skips Windows-side pruning of WSL caches and preserves at
-least the most recently written generation per crate name and profile directory. Other feature
-and test variants can need rebuilding. The budget is a goal, not a cap. No dependency libraries,
-release binaries, or entire benchmark trees are deleted.
-
-The test profile inherits dev's line tables. Use `CARGO_PROFILE_DEV_DEBUG=2` for full
-variable information. Run `cargo test -p egui_software --test suite text::` to select
-a module in the combined integration binary. Run `python scripts/tests/test_cargo_cache.py`
-for cache and measurement regression coverage.
-
 ## Gate
 
 `python scripts/check_fork.py` runs the same steps locally and in CI:

@@ -1,5 +1,10 @@
 # Recent Log
 
+## 2026-12-27 - Developer build I/O change reverted (0.38.1-clearcpu.10)
+
+- 29c34c7b6 (line tables only in the dev profile, `tests/suite/`, `build_metrics.py`, `cargo_cache.py`)
+  was still unpushed when `.9` was released and went out with it by mistake. Reverted as a whole.
+
 ## 2026-12-27 - `GdiFlush` before the CPU touches the DIB (0.38.1-clearcpu.9)
 
 - `eframe` (`software_integration.rs`): `Win32Buffer::pixels_mut` calls `GdiFlush` first. GDI batches

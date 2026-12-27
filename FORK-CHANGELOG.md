@@ -5,6 +5,14 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 
 ## Unreleased
 
+## 0.38.1-clearcpu.10 - 2026-12-27
+
+### Changed
+
+- **Development builds:** Reverted the build I/O change of `0.38.1-clearcpu.9`, which was not meant to
+  be released: the dev profile's debug records, the layout of the integration tests and the gate are
+  as in `0.38.1-clearcpu.8` again. The library code is the same as in `0.38.1-clearcpu.9`.
+
 ## 0.38.1-clearcpu.9 - 2026-12-27
 
 ### Fixed

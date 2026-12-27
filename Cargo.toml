@@ -43,8 +43,6 @@ panic = "abort" # This leads to better optimizations and smaller binaries (and i
 
 
 [profile.dev]
-# CLEARCPU (#26): keep source locations without full debug records in dev and tests.
-debug = "line-tables-only"
 # Can't leave this on by default, because it breaks the Windows build. Related: https://github.com/rust-lang/cargo/issues/4897
 # split-debuginfo = "unpacked" # faster debug builds on mac
 # opt-level = 1                # Make debug builds run faster
