@@ -1,5 +1,12 @@
 # Recent Log
 
+## 2026-12-27 - `GdiFlush` before the CPU touches the DIB (0.38.1-clearcpu.9)
+
+- `eframe` (`software_integration.rs`): `Win32Buffer::pixels_mut` calls `GdiFlush` first. GDI batches
+  per thread, so the last `BitBlt` may still have to read the bitmap; the documentation of
+  `CreateDIBSection` requires the flush. Found in an audit of the fork's `unsafe` code, not as a visible
+  bug. The rest of the fork's own `unsafe` was fine.
+
 ## 2026-12-25 - Full fork review fixes across all subsystems (0.38.1-clearcpu.8)
 
 - `eframe` (`software_integration.rs`, `epi.rs`): moved `present_rects(self, ...)` onto

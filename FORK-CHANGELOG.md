@@ -5,6 +5,14 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 
 ## Unreleased
 
+## 0.38.1-clearcpu.9 - 2026-12-27
+
+### Fixed
+
+- **CPU renderer, Windows:** Painting a frame waits until GDI has finished presenting the previous
+  one, as Windows requires for bitmaps that a program writes to directly. Without this, a present
+  still queued in GDI could have shown parts of the next frame.
+
 ### Improved
 
 - **Development builds:** Smaller debug records and two shared integration test binaries reduce
