@@ -1,6 +1,6 @@
 # Recent Log
 
-## 2026-12-28 - No tearing on Windows (unreleased)
+## 2026-12-28 - No tearing on Windows (0.38.1-clearcpu.13)
 
 - Cause: `present_rects` copied changes that are far apart one by one (11 % of the scrolled frames of
   nvoxide at 2100x1380, 27 % at 2560x1440). Such a frame is torn in one of three cases.
@@ -10,7 +10,7 @@
 - With the WARP swap chain, 1.4 instead of 1.5 ms per present, but painting takes 0.4 ms longer, and
   scrolling a maximized 4K window about 20 % more CPU cycles.
 
-## 2026-12-28 - Several threads paint large changes (unreleased)
+## 2026-12-28 - Several threads paint large changes (0.38.1-clearcpu.13)
 
 - `egui_software` (`parallel.rs`): scrolled frame of 3840x2110 pixels: UI 0.8, plan 0.1, paint 3.4, copy
   0.4 ms with one thread. Paint with 2, 3, 4, 6, 8 threads: 2.1, 1.6, 1.4, 1.2, 1.1 ms. Four is the

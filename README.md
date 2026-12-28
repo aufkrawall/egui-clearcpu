@@ -25,15 +25,15 @@
 > eframe = { version = "0.38.1", features = ["software"] }
 >
 > [patch.crates-io]
-> ecolor = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.12" }
-> eframe = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.12" }
-> egui = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.12" }
-> egui-wgpu = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.12" }
-> egui-winit = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.12" }
-> egui_glow = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.12" }
-> emath = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.12" }
-> epaint = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.12" }
-> epaint_default_fonts = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.12" }
+> ecolor = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.13" }
+> eframe = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.13" }
+> egui = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.13" }
+> egui-wgpu = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.13" }
+> egui-winit = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.13" }
+> egui_glow = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.13" }
+> emath = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.13" }
+> epaint = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.13" }
+> epaint_default_fonts = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.13" }
 > ```
 >
 > Select the CPU renderer with `NativeOptions::renderer`. Sub-pixel text is off by default; see
