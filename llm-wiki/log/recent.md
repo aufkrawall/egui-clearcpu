@@ -1,5 +1,13 @@
 # Recent Log
 
+## 2026-12-28 - Several threads paint large changes (unreleased)
+
+- `egui_software` (`parallel.rs`): scrolled frame of 3840x2110 pixels: UI 0.8, plan 0.1, paint 3.4, copy
+  0.4 ms with one thread. Paint with 2, 3, 4, 6, 8 threads: 2.1, 1.6, 1.4, 1.2, 1.1 ms. Four is the
+  default, because more cost work without much gain.
+- `std::thread::scope` starts the threads for each frame. A pool that keeps them would need `unsafe` or
+  a dependency, and starting them is cheap enough.
+
 ## 2026-12-28 - Even motion for the CPU renderer on Windows (0.38.1-clearcpu.12)
 
 Reported as juddering, ghosting text while scrolling on a 240 Hz OLED display. Measured at 144 Hz.

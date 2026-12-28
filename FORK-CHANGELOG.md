@@ -5,6 +5,13 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 
 ## Unreleased
 
+### Improved
+
+- **CPU renderer, large windows:** Up to four threads paint a frame in which much has changed, for
+  example a scrolled list. In a window of 3840x2110 pixels, such a frame takes 2.7 ms instead of 4.7 ms,
+  which is fast enough for a 240 Hz display. Small changes are still painted by one thread.
+  `Painter::set_max_threads` limits their number.
+
 ## 0.38.1-clearcpu.12 - 2026-12-28
 
 ### Improved

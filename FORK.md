@@ -575,6 +575,24 @@ old way, and checks that a static frame with faded text repaints nothing.
 `subpixel::tests::filter_rgba_alpha_row_matches_filter_row_bit_for_bit`,
 `context::tests::test_accesskit_enabled_atomic_mirror`, plus all existing `epaint`/`egui` tests.
 
+### 26. `egui_software`: large changes are painted by several threads
+
+| File | Change | Why |
+| --- | --- | --- |
+| `crates/egui_software/src/parallel.rs` | **new**: splits the target into horizontal bands with about the same number of dirty pixels and paints them with up to four threads | One thread needed 4.7 ms for a scrolled frame of 3840x2110 pixels, more than a refresh of a 240 Hz display takes. Four need 2.7 ms. |
+| `crates/egui_software/src/target.rs` | `Target::split()`; a band keeps the coordinates of the whole target and ignores other rows | No `unsafe`, and the painting code does not know about bands. |
+| `crates/egui_software/src/lib.rs` | `Brush` holds what one thread needs; `Painter::set_max_threads()` | Glyph tables, tessellator and buffers cannot be shared. |
+
+- Fewer than 800,000 changed pixels are painted by the calling thread alone, so typing, hovering and
+  small animations start no thread. The threads end with the frame.
+- Together, four threads do 20 to 24 % more work than one, for starting them and for shapes that lie
+  in several bands.
+- At 2100x1380 pixels, painting takes 0.8 ms instead of 1.8 ms.
+
+**Coverage:** `crates/egui_software/tests/threads.rs` compares every pixel of several frames painted by
+one, two, three and five threads. The bands have unit tests in `parallel.rs`. Times were measured on an
+8-core Ryzen 7 5700X.
+
 ## Rebase runbook
 
 ```

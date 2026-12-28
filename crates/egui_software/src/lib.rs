@@ -49,6 +49,7 @@
 mod curves;
 mod damage;
 mod math;
+mod parallel;
 mod raster;
 mod span;
 mod target;
@@ -163,6 +164,8 @@ impl TessKey {
 pub struct Painter {
     textures: TextureStore,
     text_mode: TextMode,
+    /// How many threads may paint a frame, see [`Self::set_max_threads`].
+    max_threads: Option<usize>,
     /// What the font atlas holds. `Off` until [`Self::set_text_options`] says otherwise.
     subpixel: epaint::text::SubpixelMode,
     /// Turns glyph coverage into alpha, see [`epaint::text::GlyphBlend`].
@@ -177,11 +180,36 @@ pub struct Painter {
     damage_shape_bounds: Vec<PixelRect>,
     /// Reusable scratch buffer for flattened input shapes.
     flat_shapes: Vec<ClippedShape>,
+    /// What each thread but the first keeps between frames. The first one uses `scratch`.
+    more_threads: Vec<ThreadState>,
+    scratch: Scratch,
+}
+
+/// Buffers that are kept between frames.
+#[derive(Default)]
+struct Scratch {
     /// Reusable batch and primitive buffers for tessellating non-fast-path shapes.
     batch: Vec<ClippedShape>,
     primitives: Vec<ClippedPrimitive>,
     /// Cached tessellator, rebuilt only when `ShapeContext` changes.
     cached_tess: Option<(TessKey, Tessellator)>,
+}
+
+/// What a thread needs for itself to paint a part of the frame.
+#[derive(Default)]
+struct ThreadState {
+    curves: curves::TextCurves,
+    scratch: Scratch,
+}
+
+/// Paints one part of the frame, or all of it.
+struct Brush<'a> {
+    textures: &'a TextureStore,
+    text_mode: TextMode,
+    subpixel: epaint::text::SubpixelMode,
+    curves: &'a mut curves::TextCurves,
+    scratch: &'a mut Scratch,
+    missing_texture_draws: usize,
 }
 
 impl Painter {
@@ -204,6 +232,28 @@ impl Painter {
     pub fn set_text_options(&mut self, options: &epaint::text::TextOptions) {
         self.subpixel = options.subpixel;
         self.curves.set_options(options);
+        for thread in &mut self.more_threads {
+            thread.curves.set_options(options);
+        }
+    }
+
+    /// Large changes are painted by several threads. This limits their number, including the one
+    /// that calls the painter. With 1, no thread is started.
+    ///
+    /// The picture is the same with any number.
+    pub fn set_max_threads(&mut self, max_threads: usize) {
+        self.max_threads = Some(max_threads.max(1));
+    }
+
+    fn brush(&mut self) -> Brush<'_> {
+        Brush {
+            textures: &self.textures,
+            text_mode: self.text_mode,
+            subpixel: self.subpixel,
+            curves: &mut self.curves,
+            scratch: &mut self.scratch,
+            missing_texture_draws: 0,
+        }
     }
 
     pub fn text_mode(&self) -> TextMode {
@@ -252,9 +302,129 @@ impl Painter {
         pixels_per_point: f32,
         primitives: &[ClippedPrimitive],
     ) {
-        self.paint_with_scissor(target, pixels_per_point, primitives, target.bounds());
+        let mut brush = self.brush();
+        brush.paint_with_scissor(target, pixels_per_point, primitives, target.bounds());
+        self.missing_texture_draws += brush.missing_texture_draws;
     }
 
+    /// Paint **untessellated** shapes, intercepting text so glyphs are blitted directly.
+    ///
+    /// This is the entry point the `Software` renderer uses. [`Painter::paint`] remains
+    /// available for callers that already have tessellated primitives, and produces the
+    /// same output for everything except that it cannot do sub-pixel text.
+    ///
+    /// Draw order is preserved exactly: non-text shapes accumulate into a batch that is
+    /// flushed through the tessellator whenever a text shape interrupts it, so a label
+    /// drawn over a panel still lands over that panel.
+    pub fn paint_shapes(
+        &mut self,
+        target: &mut Target<'_>,
+        ctx: &ShapeContext,
+        shapes: Vec<ClippedShape>,
+    ) {
+        let mut flat_shapes = core::mem::take(&mut self.flat_shapes);
+        flat_shapes.clear();
+        flatten_clipped_shapes(shapes, &mut flat_shapes);
+        let bounds = target.bounds();
+        let mut brush = self.brush();
+        brush.paint_flat_shapes_in_rects(target, ctx, &flat_shapes, None, &[bounds]);
+        self.missing_texture_draws += brush.missing_texture_draws;
+        flat_shapes.clear();
+        self.flat_shapes = flat_shapes;
+    }
+
+    /// Clear and repaint only the tiles whose shapes or render state changed
+    /// since the previous call, returning the disjoint dirty rectangles so the
+    /// caller can skip or restrict `present_with_damage`.
+    ///
+    /// Pass `force_full = true` whenever the target buffer does not preserve
+    /// the previously painted frame (e.g. `softbuffer::Buffer::age() != 1`).
+    pub fn paint_shapes_damaged(
+        &mut self,
+        target: &mut Target<'_>,
+        ctx: &ShapeContext,
+        shapes: Vec<ClippedShape>,
+        clear: Color32,
+        force_full: bool,
+    ) -> DamageStats {
+        self.paint_shapes_damaged_aged(target, ctx, shapes, clear, force_full, 1)
+    }
+
+    /// [`Painter::paint_shapes_damaged`] into a buffer that holds the frame presented
+    /// `buffer_age` presents ago (`softbuffer::Buffer::age()`), not necessarily the
+    /// last one.
+    ///
+    /// Such a buffer lacks the changes of every frame since, so those tiles are
+    /// repainted too, from a short record of what each presented frame changed. Up to
+    /// [`MAX_BUFFER_AGE`]; an age of 0 (contents undefined) or beyond what is on
+    /// record is painted in full. This is what keeps Wayland incremental: its `wl_shm`
+    /// buffers alternate, so every frame reports age 2, and treating that as "repaint
+    /// everything" made a one-cell telemetry update cost a whole window.
+    pub fn paint_shapes_damaged_aged(
+        &mut self,
+        target: &mut Target<'_>,
+        ctx: &ShapeContext,
+        shapes: Vec<ClippedShape>,
+        clear: Color32,
+        force_full: bool,
+        buffer_age: u8,
+    ) -> DamageStats {
+        let mut flat_shapes = core::mem::take(&mut self.flat_shapes);
+        flat_shapes.clear();
+        flatten_clipped_shapes(shapes, &mut flat_shapes);
+        let bounds = target.bounds();
+        let clear_bgrx = pack_rgb(clear.r(), clear.g(), clear.b());
+        let key = damage::FrameKey::new(
+            target.width(),
+            target.height(),
+            ctx,
+            clear_bgrx,
+            self.text_mode,
+            self.subpixel,
+            self.curves.key(),
+        );
+        let mut shape_bounds = core::mem::take(&mut self.damage_shape_bounds);
+        let stats = self.damage.plan(
+            key,
+            &flat_shapes,
+            ctx,
+            &self.textures,
+            force_full,
+            buffer_age,
+            bounds,
+            &mut shape_bounds,
+        );
+        if !stats.dirty_rects.is_empty() {
+            self.paint_frame(
+                target,
+                &parallel::Frame {
+                    ctx,
+                    shapes: &flat_shapes,
+                    shape_bounds: &shape_bounds,
+                    dirty_rects: &stats.dirty_rects,
+                    clear: clear_bgrx,
+                },
+            );
+        }
+        flat_shapes.clear();
+        self.flat_shapes = flat_shapes;
+        self.damage_shape_bounds = shape_bounds;
+        stats
+    }
+
+    /// Tell the painter the frame it just painted with
+    /// [`Painter::paint_shapes_damaged_aged`] was not presented (nothing to present, a
+    /// hidden window, a failed present).
+    ///
+    /// Its record of per-present changes must count presents, because a buffer's age
+    /// does: an unpresented frame left on record would make the next older buffer skip
+    /// tiles it still lacks. Dropping the entry only ever repaints more.
+    pub fn forget_unpresented_frame(&mut self) {
+        self.damage.forget_last_frame();
+    }
+}
+
+impl Brush<'_> {
     fn paint_with_scissor(
         &mut self,
         target: &mut Target<'_>,
@@ -352,130 +522,9 @@ impl Painter {
         }
     }
 
-    /// Paint **untessellated** shapes, intercepting text so glyphs are blitted directly.
-    ///
-    /// This is the entry point the `Software` renderer uses. [`Painter::paint`] remains
-    /// available for callers that already have tessellated primitives, and produces the
-    /// same output for everything except that it cannot do sub-pixel text.
-    ///
-    /// Draw order is preserved exactly: non-text shapes accumulate into a batch that is
-    /// flushed through the tessellator whenever a text shape interrupts it, so a label
-    /// drawn over a panel still lands over that panel.
-    pub fn paint_shapes(
-        &mut self,
-        target: &mut Target<'_>,
-        ctx: &ShapeContext,
-        shapes: Vec<ClippedShape>,
-    ) {
-        let mut flat_shapes = core::mem::take(&mut self.flat_shapes);
-        flat_shapes.clear();
-        flatten_clipped_shapes(shapes, &mut flat_shapes);
-        let bounds = target.bounds();
-        self.paint_flat_shapes_in_rects(target, ctx, &mut flat_shapes, None, &[bounds]);
-        flat_shapes.clear();
-        self.flat_shapes = flat_shapes;
-    }
-
-    /// Clear and repaint only the tiles whose shapes or render state changed
-    /// since the previous call, returning the disjoint dirty rectangles so the
-    /// caller can skip or restrict `present_with_damage`.
-    ///
-    /// Pass `force_full = true` whenever the target buffer does not preserve
-    /// the previously painted frame (e.g. `softbuffer::Buffer::age() != 1`).
-    pub fn paint_shapes_damaged(
-        &mut self,
-        target: &mut Target<'_>,
-        ctx: &ShapeContext,
-        shapes: Vec<ClippedShape>,
-        clear: Color32,
-        force_full: bool,
-    ) -> DamageStats {
-        self.paint_shapes_damaged_aged(target, ctx, shapes, clear, force_full, 1)
-    }
-
-    /// [`Painter::paint_shapes_damaged`] into a buffer that holds the frame presented
-    /// `buffer_age` presents ago (`softbuffer::Buffer::age()`), not necessarily the
-    /// last one.
-    ///
-    /// Such a buffer lacks the changes of every frame since, so those tiles are
-    /// repainted too, from a short record of what each presented frame changed. Up to
-    /// [`MAX_BUFFER_AGE`]; an age of 0 (contents undefined) or beyond what is on
-    /// record is painted in full. This is what keeps Wayland incremental: its `wl_shm`
-    /// buffers alternate, so every frame reports age 2, and treating that as "repaint
-    /// everything" made a one-cell telemetry update cost a whole window.
-    pub fn paint_shapes_damaged_aged(
-        &mut self,
-        target: &mut Target<'_>,
-        ctx: &ShapeContext,
-        shapes: Vec<ClippedShape>,
-        clear: Color32,
-        force_full: bool,
-        buffer_age: u8,
-    ) -> DamageStats {
-        let mut flat_shapes = core::mem::take(&mut self.flat_shapes);
-        flat_shapes.clear();
-        flatten_clipped_shapes(shapes, &mut flat_shapes);
-        let bounds = target.bounds();
-        let clear_bgrx = pack_rgb(clear.r(), clear.g(), clear.b());
-        let key = damage::FrameKey::new(
-            target.width(),
-            target.height(),
-            ctx,
-            clear_bgrx,
-            self.text_mode,
-            self.subpixel,
-            self.curves.key(),
-        );
-        let mut shape_bounds = core::mem::take(&mut self.damage_shape_bounds);
-        let stats = self.damage.plan(
-            key,
-            &flat_shapes,
-            ctx,
-            &self.textures,
-            force_full,
-            buffer_age,
-            bounds,
-            &mut shape_bounds,
-        );
-        if !stats.dirty_rects.is_empty() {
-            for &rect in &stats.dirty_rects {
-                let clear_rect = if self.text_mode == TextMode::Blit {
-                    uncovered_clear_rect(rect, &flat_shapes, &shape_bounds, ctx)
-                } else {
-                    rect
-                };
-                if !clear_rect.is_empty() {
-                    target.fill_rect(clear_rect, clear_bgrx);
-                }
-            }
-            self.paint_flat_shapes_in_rects(
-                target,
-                ctx,
-                &mut flat_shapes,
-                Some(&shape_bounds),
-                &stats.dirty_rects,
-            );
-        }
-        flat_shapes.clear();
-        self.flat_shapes = flat_shapes;
-        self.damage_shape_bounds = shape_bounds;
-        stats
-    }
-
-    /// Tell the painter the frame it just painted with
-    /// [`Painter::paint_shapes_damaged_aged`] was not presented (nothing to present, a
-    /// hidden window, a failed present).
-    ///
-    /// Its record of per-present changes must count presents, because a buffer's age
-    /// does: an unpresented frame left on record would make the next older buffer skip
-    /// tiles it still lacks. Dropping the entry only ever repaints more.
-    pub fn forget_unpresented_frame(&mut self) {
-        self.damage.forget_last_frame();
-    }
-
     fn take_tessellator(&mut self, ctx: &ShapeContext) -> (TessKey, Tessellator) {
         let key = TessKey::from_ctx(ctx);
-        if let Some((cached_key, tess)) = self.cached_tess.take()
+        if let Some((cached_key, tess)) = self.scratch.cached_tess.take()
             && cached_key == key
         {
             return (cached_key, tess);
@@ -487,23 +536,23 @@ impl Painter {
         &mut self,
         target: &mut Target<'_>,
         ctx: &ShapeContext,
-        flat_shapes: &mut Vec<ClippedShape>,
+        flat_shapes: &[ClippedShape],
         shape_bounds: Option<&[PixelRect]>,
         dirty_rects: &[PixelRect],
     ) {
         let (tess_key, mut tess) = self.take_tessellator(ctx);
 
         if self.text_mode == TextMode::Tessellate {
-            let primitives = tess.tessellate_shapes(core::mem::take(flat_shapes));
+            let primitives = tess.tessellate_shapes(flat_shapes.to_vec());
             self.paint_primitives_in_rects(target, ctx.pixels_per_point, &primitives, dirty_rects);
-            self.cached_tess = Some((tess_key, tess));
+            self.scratch.cached_tess = Some((tess_key, tess));
             return;
         }
 
         let bounds = target.bounds();
-        let mut batch = core::mem::take(&mut self.batch);
+        let mut batch = core::mem::take(&mut self.scratch.batch);
         batch.clear();
-        let mut primitives = core::mem::take(&mut self.primitives);
+        let mut primitives = core::mem::take(&mut self.scratch.primitives);
         primitives.clear();
 
         let flush_batch = |painter: &mut Self,
@@ -526,7 +575,7 @@ impl Painter {
             primitives.clear();
         };
 
-        for (idx, clipped) in flat_shapes.drain(..).enumerate() {
+        for (idx, clipped) in flat_shapes.iter().enumerate() {
             if let Some(sb) = shape_bounds
                 && !dirty_rects
                     .iter()
@@ -585,7 +634,7 @@ impl Painter {
                 && fast_textured.is_none()
                 && fast_split.is_none()
             {
-                batch.push(clipped);
+                batch.push(clipped.clone());
                 continue;
             }
 
@@ -657,7 +706,7 @@ impl Painter {
                     }
                 }
                 if border_any {
-                    tess.tessellate_clipped_shape(clipped, &mut primitives);
+                    tess.tessellate_clipped_shape(clipped.clone(), &mut primitives);
                     for &b in &border_regions[..split.border_count] {
                         if b.is_empty() {
                             continue;
@@ -691,9 +740,9 @@ impl Painter {
         }
 
         flush_batch(self, target, &mut tess, &mut batch, &mut primitives);
-        self.batch = batch;
-        self.primitives = primitives;
-        self.cached_tess = Some((tess_key, tess));
+        self.scratch.batch = batch;
+        self.scratch.primitives = primitives;
+        self.scratch.cached_tess = Some((tess_key, tess));
     }
 
     /// A tessellator configured for this frame.
@@ -937,14 +986,7 @@ impl Painter {
                         // Fallback blitting mutates `self.curves` and can evict the slot
                         // stored in `cached_color`.
                         cached_color = None;
-                        if text::blit_quad(
-                            target,
-                            clip,
-                            &quad,
-                            atlas,
-                            self.subpixel,
-                            &mut self.curves,
-                        ) {
+                        if text::blit_quad(target, clip, &quad, atlas, self.subpixel, self.curves) {
                             last_quad_base = Some(base);
                             continue;
                         }
@@ -957,7 +999,7 @@ impl Painter {
                     resolve(idx[2], true),
                 ];
                 cached_color = None;
-                raster::triangle_text(target, clip, vertices, atlas, &mut self.curves);
+                raster::triangle_text(target, clip, vertices, atlas, self.curves);
             }
         }
 
@@ -1047,7 +1089,7 @@ impl Painter {
             let font_atlas = mesh.texture_id == epaint::TextureId::default();
             match sampler {
                 Some(atlas) if font_atlas => {
-                    raster::triangle_text(target, clip, vertices, atlas, &mut self.curves);
+                    raster::triangle_text(target, clip, vertices, atlas, self.curves);
                 }
                 _ => raster::triangle(target, clip, vertices, sampler),
             }

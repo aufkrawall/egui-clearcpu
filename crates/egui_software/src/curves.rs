@@ -203,6 +203,16 @@ impl TextCurves {
         }
     }
 
+    /// The same correction for another thread, which makes its own tables.
+    pub fn without_tables(&self) -> Self {
+        Self {
+            blend: self.blend,
+            gray_at_blend: self.gray_at_blend,
+            colors: Vec::new(),
+            oldest: 0,
+        }
+    }
+
     /// Everything that changes pixels, for the damage tracker.
     pub fn key(&self) -> (GlyphBlend, bool) {
         (self.blend, self.gray_at_blend)

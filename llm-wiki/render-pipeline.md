@@ -75,6 +75,10 @@ missing frames are repainted too. The age comes from softbuffer or from the DIB,
 local "already presented" flag. A DIB that is kept for another window size reports age 0. Wayland
 alternates two buffers, so an age of 2 is normal there.
 
+**A clip must not change a pixel inside of it.** Damage tracking repaints single tiles, and with much
+to paint, several threads each paint a band of rows (`parallel.rs`). Code whose result depends on where
+the clip or the target starts would show seams there. `tests/threads.rs` compares every pixel.
+
 **Paint and present errors are not fatal.** They are logged, the surface counts as unpainted, and
 a retry follows after 50 ms. No synchronous repaint may be scheduled from inside `WM_PAINT`; it
 would re-enter the paint.

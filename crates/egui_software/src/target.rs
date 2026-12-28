@@ -1,5 +1,7 @@
 //! The pixel buffer the software renderer draws into.
 
+use core::ops::Range;
+
 use emath::Rect;
 
 /// A borrowed 32-bit-per-pixel render target in `softbuffer`'s layout.
@@ -17,6 +19,8 @@ pub struct Target<'a> {
     width: u32,
     height: u32,
     stride: u32,
+    /// The rows that `pixels` holds. All of them, except for a part made by [`Self::split`].
+    rows: Range<u32>,
 }
 
 impl<'a> Target<'a> {
@@ -51,7 +55,39 @@ impl<'a> Target<'a> {
             width,
             height,
             stride,
+            rows: 0..height,
         })
+    }
+
+    /// Splits the target into horizontal bands that can be painted at the same time.
+    ///
+    /// Each one ends at the next row of `ends`, which have to ascend, and the last one at the last
+    /// row. A band has the coordinates of the whole target and ignores what is outside of it.
+    pub(crate) fn split(&mut self, ends: impl IntoIterator<Item = u32>) -> Vec<Target<'_>> {
+        let (width, height, stride) = (self.width, self.height, self.stride);
+        let mut start = self.rows.start;
+        let last = self.rows.end;
+        let mut rest = &mut *self.pixels;
+        let mut bands = Vec::new();
+        for end in ends.into_iter().chain([last]) {
+            let end = end.clamp(start, last);
+            if end == start {
+                continue;
+            }
+            // The last row may lack its padding.
+            let len = ((end - start) as usize * stride as usize).min(rest.len());
+            let (pixels, below) = rest.split_at_mut(len);
+            rest = below;
+            bands.push(Target {
+                pixels,
+                width,
+                height,
+                stride,
+                rows: start..end,
+            });
+            start = end;
+        }
+        bands
     }
 
     #[inline]
@@ -69,15 +105,23 @@ impl<'a> Target<'a> {
         self.stride
     }
 
-    /// The whole target as an integer rectangle.
+    /// The whole target as an integer rectangle, or the part of it that can be painted.
     #[inline]
     pub fn bounds(&self) -> PixelRect {
         PixelRect {
             min_x: 0,
-            min_y: 0,
+            min_y: self.rows.start as i32,
             max_x: self.width as i32,
-            max_y: self.height as i32,
+            max_y: self.rows.end as i32,
         }
+    }
+
+    /// Where a row starts in `pixels`.
+    #[inline]
+    fn row_start(&self, y: u32) -> Option<usize> {
+        self.rows
+            .contains(&y)
+            .then(|| (y - self.rows.start) as usize * self.stride as usize)
     }
 
     /// One row of pixels, `width` long (padding excluded).
@@ -86,26 +130,20 @@ impl<'a> Target<'a> {
     /// inner loop, which is why the rasterizer needs no `unsafe`.
     #[inline]
     pub fn row_mut(&mut self, y: u32) -> Option<&mut [u32]> {
-        if y >= self.height {
-            return None;
-        }
-        let start = (y as usize) * (self.stride as usize);
+        let start = self.row_start(y)?;
         self.pixels.get_mut(start..start + self.width as usize)
     }
 
     #[inline]
     pub fn row(&self, y: u32) -> Option<&[u32]> {
-        if y >= self.height {
-            return None;
-        }
-        let start = (y as usize) * (self.stride as usize);
+        let start = self.row_start(y)?;
         self.pixels.get(start..start + self.width as usize)
     }
 
     /// Fill an already-clipped rectangle with an opaque colour.
     pub fn fill_rect(&mut self, rect: PixelRect, bgrx: u32) {
-        let min_y = rect.min_y.max(0) as u32;
-        let max_y = (rect.max_y.max(0) as u32).min(self.height);
+        let min_y = (rect.min_y.max(0) as u32).max(self.rows.start);
+        let max_y = (rect.max_y.max(0) as u32).min(self.rows.end);
         if min_y >= max_y {
             return;
         }
@@ -117,17 +155,16 @@ impl<'a> Target<'a> {
         // Full target fast path (e.g. Painter::clear): single contiguous vectorised memset.
         if min_x == 0
             && max_x == self.width as usize
-            && min_y == 0
-            && max_y == self.height
+            && (min_y..max_y) == self.rows
             && self.stride == self.width
         {
-            let total = (self.width as usize) * (self.height as usize);
+            let total = (self.width as usize) * self.rows.len();
             self.pixels[..total].fill(bgrx);
             return;
         }
         let span_len = max_x - min_x;
         for y in min_y..max_y {
-            let start = (y as usize) * (self.stride as usize) + min_x;
+            let start = (y - self.rows.start) as usize * self.stride as usize + min_x;
             self.pixels[start..start + span_len].fill(bgrx);
         }
     }
