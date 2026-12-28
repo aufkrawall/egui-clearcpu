@@ -7,7 +7,7 @@ use winit::{
     window::WindowId,
 };
 
-use ahash::HashMap;
+use ahash::{HashMap, HashSet};
 
 use super::winit_integration::{UserEvent, WinitApp};
 use crate::{
@@ -112,6 +112,9 @@ fn with_event_loop<R>(
 struct WinitAppWrapper<T: WinitApp> {
     windows_next_repaint_times: HashMap<WindowId, Instant>,
 
+    /// CLEARCPU (#22): windows whose repaint waits for [`WinitApp::postpone_frame`].
+    postponed_windows: HashSet<WindowId>,
+
     /// Windows we asked to redraw, and when to give up waiting for their `RedrawRequested`.
     windows_redraw_deadlines: HashMap<WindowId, Instant>,
 
@@ -134,6 +137,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
     fn new(winit_app: T, run_and_return: bool, dispatch_timers_before_paint: bool) -> Self {
         Self {
             windows_next_repaint_times: HashMap::default(),
+            postponed_windows: HashSet::default(),
             windows_redraw_deadlines: HashMap::default(),
             last_invisible_repaint: HashMap::default(),
             in_check_redraw: false,
@@ -268,6 +272,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                     } else if let Some(due) = self.winit_app.postpone_frame(*window_id, now) {
                         // CLEARCPU (#22): keep the repaint, just not before its slot.
                         *repaint_time = due;
+                        self.postponed_windows.insert(*window_id);
                         return true;
                     } else {
                         self.last_invisible_repaint.remove(window_id);
@@ -513,6 +518,10 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
             let event_result = match event {
                 winit::event::WindowEvent::RedrawRequested => {
                     self.windows_redraw_deadlines.remove(&window_id);
+                    if self.postponed_windows.remove(&window_id) {
+                        // This is the postponed repaint. It can come before its time.
+                        self.windows_next_repaint_times.remove(&window_id);
+                    }
                     self.winit_app
                         .run_ui_and_paint(event_loop, window_id, PassMode::Full)
                 }

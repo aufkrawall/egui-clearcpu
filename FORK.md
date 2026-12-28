@@ -516,27 +516,34 @@ every fill in linear space, so grayscale text there is reported but not bounded.
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/eframe/src/native/frame_pacer.rs` | **new**: `FramePacer` allows one frame per display refresh (`RawInput::predicted_dt`) on Windows and X11 | Wayland paces redraws by the frame callback (#18). On Windows and X11 a software present returns at once and winit's `pre_present_notify` does nothing, so continuous repaint requests (a spinner, a fading scroll bar, a tooltip wait) ran uncapped: a spinner drew 3,900 frames per second on a 144 Hz display and used a whole core. |
+| `crates/eframe/src/native/frame_pacer.rs` | **new**: `FramePacer` allows one frame per display refresh on Windows and X11. X11 follows a timer (`RawInput::predicted_dt`) | Wayland paces redraws by the frame callback (#18). On Windows and X11 a software present returns at once and winit's `pre_present_notify` does nothing, so continuous repaint requests (a spinner, a fading scroll bar, a tooltip wait) ran uncapped: a spinner drew 3,900 frames per second on a 144 Hz display and used a whole core. |
+| `crates/eframe/src/native/display_clock.rs` | **new**, Windows only: `DisplayClock`, a thread that waits for the vertical blank of the window's monitor (`D3DKMTWaitForVerticalBlankEvent`) and then repaints the window. It sleeps while no repaint is wanted. | A timer drifts against the display: Windows reports 143 for 143.98 Hz, so about once per second a refresh showed no new frame or skipped one. `DwmFlush` knows only one clock for all monitors. |
+| `crates/eframe/src/native/software_integration.rs` | `in_one_piece()`: neighboring damage rects reach the window with one `BitBlt`. `RawInput::time` is the start of the refresh | Windows could show a window between two of up to 12 copies: scrolled text next to its old place. The motion of a frame must not depend on when the event loop got to it. |
 | `crates/eframe/src/native/{winit_integration,run,software_integration}.rs` | `WinitApp::postpone_frame()` (default `None`); `check_redraw_requests` moves a due repaint to the time it returns. The CPU renderer asks its `FramePacer`, and tells it about input. | the call sites |
 | `crates/eframe/src/native/software_integration.rs` | `runs_logic_only()` with a `ran_ui_once` flag: a hidden **Wayland** window drops to `App::logic` after its first UI pass instead of after its first present. | #18 forbids a hidden Wayland window to present, so `has_presented_once` never became true and a start minimized to the tray ran the whole UI on every tick until it was first opened. |
 | `crates/egui-wgpu/src/winit.rs` | `on_window_resized` on Linux records the size and sets `needs_reconfigure`; the next paint configures. Painters with a depth or MSAA target keep the immediate path. | X11 can deliver several sizes between two frames, and each `Surface::configure` rebuilt the swapchain and waited for the GPU. |
 
 - A repaint is delayed, never dropped. The first frame of an idle window is immediate.
-- Input does not wait: a window event that repaints also opens the slot. The exception is a mouse
-  move on X11, because a drag there would paint every move. On Windows a drag is still unlimited
-  (#10).
-- The slots follow a timer, not the display's vertical blank, so this does not prevent tearing or
-  an occasional repeated frame.
+- Input does not wait: a window event that repaints also opens the slot. Mouse moves and the wheel
+  are the exception. They move something over many frames, which only looks even with one frame per
+  refresh. The first one after a pause is still shown at once.
+- On X11, the slots follow a timer, not the display's vertical blank, so this does not prevent
+  tearing or an occasional repeated frame there.
+- A frame that takes longer than a refresh is followed by one at the start of the next refresh, so
+  a slow machine gets an even, lower rate.
 - While the user moves or resizes a window or has its system menu open, Windows runs its own
-  message loop and winit's `WaitUntil` never fires. Postponed frames would only appear with the
-  next event, so each one also starts a window timer as a fallback. Animations run at about 30
-  frames per second during that time.
+  message loop and winit's `WaitUntil` never fires. The repaint of the `DisplayClock` arrives
+  anyway.
+- Without a refresh to wait for (remote session, display asleep), the thread sleeps for the refresh
+  interval instead. If nothing comes for 100 ms, the event loop paints on its own.
 - macOS is not limited here; whether it needs it was not checked.
 
 **Coverage:** the tests in `frame_pacer.rs` run a spinner and a fade on a simulated clock and count
-the frames; `runs_logic_only` has a unit test. The event-loop wiring, the fallback timer and the
-swapchain path need a real window and have no automated test. On Windows they were measured with a
-temporary program: frame rate, key latency, and the frame rate during a window move.
+the frames; `runs_logic_only` has a unit test. The event-loop wiring, the `DisplayClock` and the
+swapchain path need a real window and have no automated test. On Windows they were measured with
+temporary tracing at 144 Hz, while the wheel turned and while a scroll bar was dragged with 1000
+mouse moves per second: one frame per refresh, always 2.5 to 3.2 ms after its start. Other refresh
+rates and several monitors were not measured.
 
 ### 23. `epaint`: `TexturesDelta` drop assert must not double-panic during unwind
 

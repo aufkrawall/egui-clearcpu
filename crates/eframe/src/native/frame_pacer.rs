@@ -8,146 +8,125 @@ use std::time::Instant;
 
 use winit::window::Window;
 
+#[cfg(target_os = "windows")]
+use super::display_clock::DisplayClock;
+
 /// Decides when the next frame of one window may start.
 ///
 /// Repaints that the app asks for wait for the next slot, and there is one slot per display
 /// refresh. A frame that shows new input does not wait, see [`Self::on_input`].
+///
+/// On Windows, the slots are the refreshes of the monitor, see [`DisplayClock`]. Elsewhere, and if
+/// that fails, they follow a timer.
 #[derive(Default)]
 pub(super) struct FramePacer {
-    /// The earliest start of the next frame.
-    next_slot: Option<Instant>,
+    last_frame: Option<LastFrame>,
 
     #[cfg(target_os = "windows")]
-    fallback_timer: fallback_timer::FallbackTimer,
+    clock: DisplayClock,
+}
+
+struct LastFrame {
+    /// The earliest start of the next frame.
+    next_slot: Instant,
+
+    /// The time between two refreshes.
+    #[cfg(target_os = "windows")]
+    interval: Duration,
 }
 
 impl FramePacer {
     /// Call this when a frame starts. `interval_secs` is the time between two refreshes, or `None`
     /// if something else already paces this window.
-    pub fn on_frame_start(&mut self, now: Instant, interval_secs: Option<f32>) {
+    ///
+    /// Returns how late the frame started, if it belongs to a refresh of the display. Motion looks
+    /// even if a frame shows the state at that time.
+    pub fn on_frame_start(&mut self, now: Instant, interval_secs: Option<f32>) -> Duration {
         #[cfg(target_os = "windows")]
-        self.fallback_timer.stop();
+        let refresh = self.clock.cancel();
+        #[cfg(not(target_os = "windows"))]
+        let refresh: Option<Instant> = None;
 
-        let previous_slot = self.next_slot.take();
+        let last_frame = self.last_frame.take();
         let Some(interval) = interval_secs.and_then(plausible_interval) else {
-            return;
+            return Duration::ZERO;
         };
         // The event loop always wakes up a little late. Counting from the slot instead of from
         // `now` keeps that from adding up to a lower frame rate.
-        let start = previous_slot
+        let start = refresh
+            .or_else(|| last_frame.map(|frame| frame.next_slot))
             .filter(|slot| *slot <= now && now.duration_since(*slot) < interval)
             .unwrap_or(now);
-        self.next_slot = Some(start + interval);
+        self.last_frame = Some(LastFrame {
+            next_slot: start + interval,
+            #[cfg(target_os = "windows")]
+            interval,
+        });
+        if refresh.is_some() {
+            now.duration_since(start)
+        } else {
+            Duration::ZERO
+        }
     }
 
     /// Call this for input that has to be shown at once. The next frame does not wait.
     pub fn on_input(&mut self) {
-        self.next_slot = None;
+        self.last_frame = None;
+    }
+
+    /// When a frame that is wanted `now` has to wait for a timer: until when?
+    pub fn wait_until(&self, now: Instant) -> Option<Instant> {
+        self.last_frame
+            .as_ref()
+            .map(|frame| frame.next_slot)
+            .filter(|slot| now < *slot)
     }
 
     /// When a frame that is wanted `now` has to wait: until when?
-    pub fn wait_until(&self, now: Instant) -> Option<Instant> {
-        self.next_slot.filter(|slot| now < *slot)
-    }
-
-    /// Like [`Self::wait_until`], but also makes sure that the window is painted if the event loop
-    /// cannot wake up at that time.
+    ///
+    /// On Windows, the window is usually repainted before that, when the display refreshes.
     #[cfg_attr(
         not(target_os = "windows"),
-        expect(clippy::needless_pass_by_ref_mut, reason = "Windows starts a timer")
+        expect(clippy::needless_pass_by_ref_mut, reason = "Windows uses a thread")
     )]
     pub fn postpone(&mut self, window: &Window, now: Instant) -> Option<Instant> {
-        let slot = self.wait_until(now)?;
         #[cfg(target_os = "windows")]
-        self.fallback_timer.start(window, slot.duration_since(now));
+        if let Some(frame) = &self.last_frame
+            // Even a frame that took longer than a refresh is followed by one that starts together
+            // with a refresh. That gives an even, lower rate.
+            && now < frame.next_slot + frame.interval
+            && self.clock.request_repaint(window, frame.interval)
+        {
+            return Some(now + MISSING_REFRESH);
+        }
         #[cfg(not(target_os = "windows"))]
         let _ = window;
-        Some(slot)
+        self.wait_until(now)
+    }
+
+    /// Call this at the end of a frame, with the time after which the app wants the next one.
+    ///
+    /// Time steps of an animation can be a little longer than a refresh takes, because the refresh
+    /// rate is not known exactly. The next frame must not miss a refresh because of that.
+    #[cfg(target_os = "windows")]
+    pub fn on_frame_end(&mut self, window: &Window, repaint_delay: Duration) {
+        if let Some(frame) = &self.last_frame
+            && repaint_delay < frame.interval.mul_f32(1.25)
+        {
+            self.clock.request_repaint(window, frame.interval);
+        }
     }
 }
+
+/// A window is painted without a refresh after this time. No display needs that long.
+#[cfg(target_os = "windows")]
+const MISSING_REFRESH: Duration = Duration::from_millis(100);
 
 /// An interval that is not a plausible duration paces nothing rather than stalling the window.
 fn plausible_interval(secs: f32) -> Option<Duration> {
     Duration::try_from_secs_f32(secs)
         .ok()
         .filter(|interval| !interval.is_zero() && *interval <= Duration::from_secs(1))
-}
-
-/// Keeps animations running while the user moves or resizes the window or has its system menu open.
-///
-/// Windows then runs its own message loop. winit does not get to wait for
-/// [`ControlFlow::WaitUntil`](winit::event_loop::ControlFlow::WaitUntil), so a postponed frame
-/// would only be painted when some other event arrives. A window timer works in every loop. It is
-/// too coarse to pace the frames otherwise, so it only fires if the regular wake-up is overdue.
-#[cfg(target_os = "windows")]
-mod fallback_timer {
-    use core::{ptr, time::Duration};
-
-    use windows_sys::Win32::{
-        Foundation::HWND,
-        Graphics::Gdi::{RDW_INTERNALPAINT, RedrawWindow},
-        UI::WindowsAndMessaging::{KillTimer, SetTimer},
-    };
-    use winit::{
-        raw_window_handle::{HasWindowHandle as _, RawWindowHandle},
-        window::Window,
-    };
-
-    /// Any number that nothing else uses for a timer of the same window.
-    const TIMER_ID: usize = 0xC1EA_2C90;
-
-    /// How much later than the regular wake-up the timer is set to fire.
-    ///
-    /// Windows counts these timers in ticks of up to 15.6 ms and can fire them a tick early.
-    /// With a smaller margin, some frames came before their slot.
-    const MARGIN: Duration = Duration::from_millis(17);
-
-    #[derive(Default)]
-    pub struct FallbackTimer {
-        /// The window with a running timer.
-        running: Option<HWND>,
-    }
-
-    impl FallbackTimer {
-        /// Starts or restarts the timer.
-        pub fn start(&mut self, window: &Window, delay: Duration) {
-            let Ok(handle) = window.window_handle() else {
-                return;
-            };
-            let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-                return;
-            };
-            let hwnd = handle.hwnd.get() as HWND;
-            let delay_ms = u32::try_from((delay + MARGIN).as_millis()).unwrap_or(u32::MAX);
-            // SAFETY: `hwnd` is a live window of this thread, and `on_timer` has the signature
-            // of a `TIMERPROC`.
-            #[expect(unsafe_code)]
-            let timer = unsafe { SetTimer(hwnd, TIMER_ID, delay_ms, Some(on_timer)) };
-            self.running = (timer != 0).then_some(hwnd);
-        }
-
-        pub fn stop(&mut self) {
-            if let Some(hwnd) = self.running.take() {
-                // SAFETY: only takes plain values. It fails harmlessly if the timer or the
-                // window is gone.
-                #[expect(unsafe_code)]
-                unsafe {
-                    KillTimer(hwnd, TIMER_ID);
-                }
-            }
-        }
-    }
-
-    #[expect(unsafe_code)]
-    unsafe extern "system" fn on_timer(hwnd: HWND, _message: u32, id: usize, _time: u32) {
-        // SAFETY: Windows calls this on the thread of the live window `hwnd`. The null pointer
-        // stands for the whole window. This only posts a `WM_PAINT`, like
-        // `Window::request_redraw`.
-        unsafe {
-            KillTimer(hwnd, id);
-            RedrawWindow(hwnd, ptr::null(), ptr::null_mut(), RDW_INTERNALPAINT);
-        }
-    }
 }
 
 #[cfg(test)]

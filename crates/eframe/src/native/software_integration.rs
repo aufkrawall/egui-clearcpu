@@ -254,6 +254,28 @@ fn rects_to_present(
     (rects, is_full)
 }
 
+/// The rect around all of `rects`, if copying that at once is better than copying each of them.
+///
+/// Windows can show a window between two copies. When a text scrolls, a part of it would then still
+/// be in its old place, which looks like a ghost of it. Rects that are far apart belong to different
+/// things, and the space between them is not worth the time.
+#[cfg(target_os = "windows")]
+fn in_one_piece(rects: &[egui_software::PixelRect]) -> Option<egui_software::PixelRect> {
+    let area = |rect: &egui_software::PixelRect| {
+        i64::from(rect.max_x - rect.min_x) * i64::from(rect.max_y - rect.min_y)
+    };
+    let whole = rects
+        .iter()
+        .copied()
+        .reduce(|a, b| egui_software::PixelRect {
+            min_x: a.min_x.min(b.min_x),
+            min_y: a.min_y.min(b.min_y),
+            max_x: a.max_x.max(b.max_x),
+            max_y: a.max_y.max(b.max_y),
+        })?;
+    (area(&whole) <= 2 * rects.iter().map(area).sum::<i64>()).then_some(whole)
+}
+
 /// Track the app's own visibility request, so eframe's first-frame reveal cannot
 /// override it (see [`EpiIntegration::post_rendering`]).
 fn note_visibility_commands(app_requested_hidden: &mut bool, commands: &[egui::ViewportCommand]) {
@@ -520,6 +542,9 @@ mod platform_surface {
                 ));
             }
 
+            let whole = super::in_one_piece(rects);
+            let rects = whole.as_ref().map_or(rects, slice::from_ref);
+
             let max_w = i32::try_from(self.buffer.width).unwrap_or(i32::MAX);
             let max_h = i32::try_from(self.buffer.height).unwrap_or(i32::MAX);
             for rect in rects.iter().copied() {
@@ -578,6 +603,8 @@ mod platform_surface {
                 if validate_full {
                     Gdi::ValidateRect(self.hwnd, ptr::null());
                 }
+                // Now, and not whenever the batch of this thread is full.
+                Gdi::GdiFlush();
             }
             self.buffer.presented = true;
             Ok(())
@@ -1291,8 +1318,12 @@ impl SoftwareWinitRunning<'_> {
         // or X11 returns at once and earns no callback, so back-to-back repaint requests (a
         // spinner, a fading scroll bar) ran as fast as the CPU allowed.
         let is_unpaced = cfg!(target_os = "windows") || is_x11(&self.window);
-        self.pacer
+        let lateness = self
+            .pacer
             .on_frame_start(pass_start, is_unpaced.then_some(raw_input.predicted_dt));
+        if let Some(time) = &mut raw_input.time {
+            *time -= lateness.as_secs_f64();
+        }
         let full_output = self.integration.update(
             self.app.as_mut(),
             None::<&DeferredViewportUiCallback>,
@@ -1341,6 +1372,11 @@ impl SoftwareWinitRunning<'_> {
                 );
             }
         }
+
+        #[cfg(target_os = "windows")]
+        let repaint_delay = viewport_output
+            .get(&ViewportId::ROOT)
+            .map_or(core::time::Duration::MAX, |output| output.repaint_delay);
 
         let size = self.window.inner_size();
         let hidden = self.window.is_visible() == Some(false)
@@ -1649,6 +1685,11 @@ impl SoftwareWinitRunning<'_> {
             return Ok(EventResult::CloseRequested);
         }
 
+        #[cfg(target_os = "windows")]
+        if paintable && !hidden {
+            self.pacer.on_frame_end(&self.window, repaint_delay);
+        }
+
         // Repaint scheduling is driven by `set_request_repaint_callback` (which
         // sends `UserEvent::RequestRepaint`), matching `wgpu_integration` and
         // `glow_integration`. Returning `EventResult::Wait` here prevents duplicate
@@ -1794,13 +1835,15 @@ impl WinitApp for SoftwareWinitApp<'_> {
         let _ = consumed;
         let _ = event_loop;
 
-        // CLEARCPU (#22): only repaints that the app asks for wait for the next display
-        // refresh. `egui_winit` already limits the wheel and hovering, but not a drag. Its
-        // moves keep waiting on X11, which delivers them one by one; Windows merges those
-        // that arrive during a frame.
-        let is_x11_move = matches!(event, winit::event::WindowEvent::CursorMoved { .. })
-            && is_x11(&running.window);
-        if repaint && !is_x11_move {
+        // CLEARCPU (#22): clicks and keys do not wait for the next display refresh. Whatever moves
+        // something over many frames does: a drag and the wheel only look even with one frame
+        // per refresh. The first of them is still shown at once.
+        let is_motion = matches!(
+            event,
+            winit::event::WindowEvent::CursorMoved { .. }
+                | winit::event::WindowEvent::MouseWheel { .. }
+        );
+        if repaint && !is_motion {
             running.pacer.on_input();
         }
 
@@ -1889,6 +1932,32 @@ impl WinitApp for SoftwareWinitApp<'_> {
 #[cfg(test)]
 mod tests {
     use super::{buffer_allocation, rects_to_present, runs_logic_only, should_force_full_paint};
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn neighboring_rects_are_copied_in_one_piece() {
+        let rect = |min_x, min_y, max_x, max_y| egui_software::PixelRect {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        };
+        let whole = |rects: &[_]| super::in_one_piece(rects);
+
+        // Lines of a scrolled text, each with another length.
+        let lines = [
+            rect(0, 0, 640, 64),
+            rect(0, 64, 320, 128),
+            rect(0, 128, 512, 192),
+        ];
+        assert_eq!(whole(&lines), Some(rect(0, 0, 640, 192)));
+        assert_eq!(whole(&lines[..1]), Some(lines[0]));
+
+        // A spinner in one corner and a text cursor in the other one.
+        let corners = [rect(0, 0, 64, 64), rect(3000, 2000, 3064, 2064)];
+        assert_eq!(whole(&corners), None);
+        assert_eq!(whole(&[]), None);
+    }
     use egui_software::PixelRect;
 
     #[test]

@@ -7,8 +7,19 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 
 ### Improved
 
+- **CPU renderer, smooth motion on Windows:** Scrolling, dragging and animations draw exactly one frame
+  per refresh of the monitor that the window is on, and always at the same moment of it. Before,
+  they followed a timer that drifted against the display, and a dragged scroll bar drew up to several
+  frames per refresh. This was visible as stutter, mostly on fast displays.
+- **CPU renderer, scrolled text on Windows:** A changed area reaches the window in one piece. Windows
+  could show it half updated before, with text in its old and its new place.
 - **Mouse wheel:** Scrolling glides evenly while the wheel turns instead of jumping ahead with every
   notch, and looks the same at every refresh rate. A notch still ends after about 0.1 seconds.
+
+### Changed
+
+- **CPU renderer, input on X11:** While something is animated, a turn of the wheel waits for the next
+  display refresh again, like a mouse move. Key presses and clicks are still shown at once.
 
 ## 0.38.1-clearcpu.11 - 2026-12-27
 

@@ -1,5 +1,21 @@
 # Recent Log
 
+## 2026-12-28 - Even motion for the CPU renderer on Windows
+
+Reported as juddering, ghosting text while scrolling on a 240 Hz OLED display. Measured at 144 Hz.
+
+- The timer of `FramePacer` drifted: Windows reports 143 for a display that runs at 143.98 Hz. A dragged
+  scroll bar was not limited at all: 25 % of the refreshes got several frames. `display_clock.rs` (#22)
+  waits for the vertical blank of the window's monitor instead. Frames are now ready 2.5 to 3.2 ms after
+  it, before 0.3 to 6.7 ms.
+- Up to 12 separate `BitBlt` calls per frame while scrolling. Now one (`in_one_piece`).
+- Each wheel notch started with a jump (22 of 60 pixels in one frame). `Glide` (#17) is even.
+- **When measuring:** the window has to be the active one. With G-SYNC, another program in front can
+  control the refresh; then it varied between 7 and 20 ms, whatever the test window did.
+- Repaints also arrive in Windows' own loop of a window move, at the full rate.
+- Not measured: 240 Hz, several monitors, remote sessions. A maximized window on a fast 4K display can
+  need more than one refresh per frame (about 3.6 ms at 3400x1900); it then runs at half the rate.
+
 ## 2026-12-27 - Frame limit for the CPU renderer on Windows (0.38.1-clearcpu.11)
 
 - `eframe` (`frame_pacer.rs`, #22): the X11 slot became `FramePacer` and now covers Windows. Input opens

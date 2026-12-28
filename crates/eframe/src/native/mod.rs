@@ -4,6 +4,8 @@ mod event_loop_context;
 pub mod run;
 
 // CLEARCPU: the CPU renderer.
+#[cfg(all(feature = "software", target_os = "windows"))]
+mod display_clock;
 #[cfg(feature = "software")]
 mod frame_pacer;
 #[cfg(feature = "software")]
