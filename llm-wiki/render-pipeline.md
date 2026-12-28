@@ -17,7 +17,7 @@ egui_software::Painter   shapes -> pixels
   |-- aligned rect       span fill
   \-- anything else      epaint tessellator -> triangle rasterizer
 eframe Renderer::Software
-  |-- Windows            own DIB section -> BitBlt per changed rect
+  |-- Windows            own DIB section -> one BitBlt, or a WARP swap chain if large
   \-- X11/Wayland/macOS  softbuffer
 ```
 
@@ -78,6 +78,10 @@ alternates two buffers, so an age of 2 is normal there.
 **A clip must not change a pixel inside of it.** Damage tracking repaints single tiles, and with much
 to paint, several threads each paint a band of rows (`parallel.rs`). Code whose result depends on where
 the clip or the target starts would show seams there. `tests/threads.rs` compares every pixel.
+
+**On Windows, copy a frame in one step.** Separate copies tear, and so does one that takes longer than
+about 1 ms. Large windows therefore use a WARP swap chain (`swap_chain.rs`), and `BitBlt` has no effect
+on a window that ever had one. Measure tearing from another process than the one that presents.
 
 **Paint and present errors are not fatal.** They are logged, the surface counts as unpainted, and
 a retry follows after 50 ms. No synchronous repaint may be scheduled from inside `WM_PAINT`; it

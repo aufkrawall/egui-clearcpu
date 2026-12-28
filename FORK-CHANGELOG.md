@@ -12,6 +12,13 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
   which is fast enough for a 240 Hz display. Small changes are still painted by one thread.
   `Painter::set_max_threads` limits their number.
 
+### Fixed
+
+- **CPU renderer, tearing on Windows:** Scrolling could show parts of the old and the new picture
+  together, because Windows can read a window while a picture is copied to it. All changes are now
+  copied at once, and large windows get finished pictures through a swap chain. That needs neither
+  the graphics driver nor a change in the app.
+
 ## 0.38.1-clearcpu.12 - 2026-12-28
 
 ### Improved

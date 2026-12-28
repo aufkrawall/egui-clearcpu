@@ -321,7 +321,7 @@ could end up blank, stale, invisible or unresponsive without any error surfacing
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/eframe/src/native/software_integration.rs` | **Windows surface replaced**: `mod platform_surface` now owns a `CreateCompatibleDC` + top-down `CreateDIBSection` buffer instead of `softbuffer`, presents with per-rect `BitBlt` whose result is checked, calls `GdiFlush` before the CPU touches the pixels again (GDI batches per thread and may still read them), `ValidateRect`s only what it blitted, merges `GetUpdateRect` into the present set (`rects_to_present`), returns `Result` from every GDI step, retries a failed resize/buffer/present after 50 ms instead of aborting (without revealing an unpainted Frame 1 or bypassing the 50 ms backoff), uses `handle_platform_output_with_event_loop`, wakes on `Occluded` transitions, and skips running `ui` at all for hidden/minimized/0×0 windows after the first frame (`update_logic_only`, returning `RepaintNext` if `logic` reveals the window). Non-Windows keeps `softbuffer` behind the same `FrameBuffer`/`SurfaceState` shape where `FrameBuffer::present_rects(self, ...)` consumes and presents the exact painted buffer (required on macOS CoreGraphics, where a second `buffer_mut()` allocates a fresh zeroed buffer) | softbuffer 0.4.8 ignored `BitBlt` failures and validated the whole window, so a failed blit froze garbage; a `WM_PAINT` with no dirty egui tiles skipped the blit entirely; GDI allocation asserted (fatal in release); a second `buffer_mut()` on macOS discarded all painted pixels; and a paint error from inside `WM_PAINT` used to re-enter the paint |
+| `crates/eframe/src/native/software_integration.rs` | **Windows surface replaced**: `mod platform_surface` now owns a `CreateCompatibleDC` + top-down `CreateDIBSection` buffer instead of `softbuffer`, presents with a `BitBlt` whose result is checked (or a swap chain, #27), calls `GdiFlush` before the CPU touches the pixels again (GDI batches per thread and may still read them), `ValidateRect`s only what it blitted, merges `GetUpdateRect` into the present set (`rects_to_present`), returns `Result` from every GDI step, retries a failed resize/buffer/present after 50 ms instead of aborting (without revealing an unpainted Frame 1 or bypassing the 50 ms backoff), uses `handle_platform_output_with_event_loop`, wakes on `Occluded` transitions, and skips running `ui` at all for hidden/minimized/0×0 windows after the first frame (`update_logic_only`, returning `RepaintNext` if `logic` reveals the window). Non-Windows keeps `softbuffer` behind the same `FrameBuffer`/`SurfaceState` shape where `FrameBuffer::present_rects(self, ...)` consumes and presents the exact painted buffer (required on macOS CoreGraphics, where a second `buffer_mut()` allocates a fresh zeroed buffer) | softbuffer 0.4.8 ignored `BitBlt` failures and validated the whole window, so a failed blit froze garbage; a `WM_PAINT` with no dirty egui tiles skipped the blit entirely; GDI allocation asserted (fatal in release); a second `buffer_mut()` on macOS discarded all painted pixels; and a paint error from inside `WM_PAINT` used to re-enter the paint |
 | `crates/eframe/src/native/software_integration.rs` | The DIB may be larger than the window (`buffer_allocation`): a step of a live resize allocates an eighth more pixels, and later steps paint into the same bitmap with a stride (`Win32Buffer::fit`). Opening, maximizing and snapping allocate exactly. A buffer more than 20 % too large is replaced. | A new DIB section consists of zeroed pages that fault in one by one: 1.8 ms for 2240 x 1680 pixels, against 0.3 ms to fill one that is already mapped, on every step. A file mapping with several DIB sections on it would keep the stride tight, but each new view faults again. |
 | `crates/eframe/src/native/run.rs` | `throttle_invisible_repaint` (a burst is delayed to `last + 100 ms`, an idle window wakes immediately), `in_check_redraw` re-entrancy guard, `windows_next_repaint_times` cleared before painting | the invisible-window repaint loop could recurse into `check_redraw_requests` and throttled tray-restore/hotkey wakeups to 100 ms+ |
 | `crates/eframe/src/native/{epi_integration,glow_integration,wgpu_integration}.rs` | `min_inner_size` clamped to the largest monitor's point size; `is_visible` also honours `window.is_visible()` and a window that `App::logic` shows again returns `EventResult::RepaintNext`; a transient `set_window` failure warns and retries instead of ending the loop; `post_rendering(window, reveal_first_frame)` does not reveal the window when the app itself asked for it to stay hidden in the same frame (`note_visibility_commands` in the software backend) | a 720×480 logical minimum exceeded small/high-zoom viewports, a revealed-but-unpainted window waited for an unrelated event, and a start-in-tray launch had its `ViewportCommand::Visible(false)` overridden by eframe's first-frame reveal — leaving the window visible with nothing left to hide it |
@@ -518,7 +518,7 @@ every fill in linear space, so grayscale text there is reported but not bounded.
 | --- | --- | --- |
 | `crates/eframe/src/native/frame_pacer.rs` | **new**: `FramePacer` allows one frame per display refresh on Windows and X11. X11 follows a timer (`RawInput::predicted_dt`) | Wayland paces redraws by the frame callback (#18). On Windows and X11 a software present returns at once and winit's `pre_present_notify` does nothing, so continuous repaint requests (a spinner, a fading scroll bar, a tooltip wait) ran uncapped: a spinner drew 3,900 frames per second on a 144 Hz display and used a whole core. |
 | `crates/eframe/src/native/display_clock.rs` | **new**, Windows only: `DisplayClock`, a thread that waits for the vertical blank of the window's monitor (`D3DKMTWaitForVerticalBlankEvent`) and then repaints the window. It sleeps while no repaint is wanted. | A timer drifts against the display: Windows reports 143 for 143.98 Hz, so about once per second a refresh showed no new frame or skipped one. `DwmFlush` knows only one clock for all monitors. |
-| `crates/eframe/src/native/software_integration.rs` | `in_one_piece()`: neighboring damage rects reach the window with one `BitBlt`. `RawInput::time` is the start of the refresh | Windows could show a window between two of up to 12 copies: scrolled text next to its old place. The motion of a frame must not depend on when the event loop got to it. |
+| `crates/eframe/src/native/software_integration.rs` | Damage rects reach the window with one copy, see #27. `RawInput::time` is the start of the refresh | Windows could show a window between two of up to 12 copies: scrolled text next to its old place. The motion of a frame must not depend on when the event loop got to it. |
 | `crates/eframe/src/native/{winit_integration,run,software_integration}.rs` | `WinitApp::postpone_frame()` (default `None`); `check_redraw_requests` moves a due repaint to the time it returns. The CPU renderer asks its `FramePacer`, and tells it about input. | the call sites |
 | `crates/eframe/src/native/software_integration.rs` | `runs_logic_only()` with a `ran_ui_once` flag: a hidden **Wayland** window drops to `App::logic` after its first UI pass instead of after its first present. | #18 forbids a hidden Wayland window to present, so `has_presented_once` never became true and a start minimized to the tray ran the whole UI on every tick until it was first opened. |
 | `crates/egui-wgpu/src/winit.rs` | `on_window_resized` on Linux records the size and sets `needs_reconfigure`; the next paint configures. Painters with a depth or MSAA target keep the immediate path. | X11 can deliver several sizes between two frames, and each `Surface::configure` rebuilt the swapchain and waited for the GPU. |
@@ -592,6 +592,33 @@ old way, and checks that a static frame with faded text repaints nothing.
 **Coverage:** `crates/egui_software/tests/threads.rs` compares every pixel of several frames painted by
 one, two, three and five threads. The bands have unit tests in `parallel.rs`. Times were measured on an
 8-core Ryzen 7 5700X.
+
+### 27. `eframe`: pictures of the CPU renderer do not tear on Windows
+
+| File | Change | Why |
+| --- | --- | --- |
+| `crates/eframe/src/native/swap_chain.rs` | **new**: `SwapChain` shows pictures through a flip-model swap chain of WARP, called through hand-written COM tables | Windows starts to read a window about 1 ms after `BitBlt` starts to write to it. A copy of 3840x2088 pixels takes 1.5 ms. |
+| `crates/eframe/src/native/software_integration.rs` | windows from 1.5 million pixels on get a swap chain; `BitBlt` copies everything that changed at once | Up to 12 separate copies per frame showed old and new parts of a scrolled list together. |
+| `crates/eframe/Cargo.toml` | `windows-sys` feature `Win32_System_LibraryLoader` | `d3d11.dll` is loaded only when it is needed. |
+
+- WARP runs on the CPU and only copies here; the painter still draws. The graphics driver is not
+  loaded. A swap chain of the driver was as fast, but took 112 MB more private memory.
+- Without WARP, the window keeps `BitBlt`. Once a window had a swap chain, `BitBlt` no longer works
+  on it. So a surface remembers that while its window is hidden and its memory is freed.
+- The buffers take turns. Each picture also uploads what changed with the one before.
+- Not used: `UpdateLayeredWindow` on a child window. It does not tear either, but takes 1 ms longer
+  for each frame and needs an entry in the manifest of the app.
+
+**Coverage:** `swap_chain::tests` shows pictures of changing size in a hidden window, which calls every
+function of the COM tables. Tearing was measured with the desktop duplication API, in another process
+than the one that shows the pictures (pictures of one grey level each, 144 Hz):
+
+| Copy | torn |
+| --- | --- |
+| 2560x1440, `BitBlt` in 12 pieces | 33 % |
+| 2560x1440, `BitBlt` in one piece | 0 % |
+| 3840x2088, `BitBlt` in one piece, started 2 / 3 / 5 ms after the refresh | 1.8 / 0.9 / 30 % |
+| 3840x2088, WARP, the same | 0.3 / 0.3 / 0 % |
 
 ## Rebase runbook
 

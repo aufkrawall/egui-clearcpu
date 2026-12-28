@@ -10,6 +10,8 @@ mod display_clock;
 mod frame_pacer;
 #[cfg(feature = "software")]
 mod software_integration;
+#[cfg(all(feature = "software", target_os = "windows"))]
+mod swap_chain;
 #[cfg(feature = "software")]
 pub(crate) use software_integration::software_frame_stats_take;
 

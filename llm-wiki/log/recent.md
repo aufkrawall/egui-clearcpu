@@ -1,5 +1,15 @@
 # Recent Log
 
+## 2026-12-28 - No tearing on Windows (unreleased)
+
+- Cause: `present_rects` copied changes that are far apart one by one (11 % of the scrolled frames of
+  nvoxide at 2100x1380, 27 % at 2560x1440). Such a frame is torn in one of three cases.
+- One `BitBlt` can tear too if it takes longer than 1 ms. In a test program with 3840x2088 pixels that
+  happened to 1 to 37 % of the pictures, but in nvoxide only to 1 of 2,100, also when each frame was
+  2 ms late. The reason for that difference is unknown.
+- With the WARP swap chain, 1.4 instead of 1.5 ms per present, but painting takes 0.4 ms longer, and
+  scrolling a maximized 4K window about 20 % more CPU cycles.
+
 ## 2026-12-28 - Several threads paint large changes (unreleased)
 
 - `egui_software` (`parallel.rs`): scrolled frame of 3840x2110 pixels: UI 0.8, plan 0.1, paint 3.4, copy

@@ -254,17 +254,13 @@ fn rects_to_present(
     (rects, is_full)
 }
 
-/// The rect around all of `rects`, if copying that at once is better than copying each of them.
-///
-/// Windows can show a window between two copies. When a text scrolls, a part of it would then still
-/// be in its old place, which looks like a ghost of it. Rects that are far apart belong to different
-/// things, and the space between them is not worth the time.
+/// CLEARCPU (#27): the rect around all of `rects`. All of it is copied at once, because Windows can
+/// show a window between two copies. When a text scrolls, a part of it is then still in its old
+/// place. The time for the unchanged pixels in between does not matter: at least 6000 of them take
+/// one microsecond.
 #[cfg(target_os = "windows")]
-fn in_one_piece(rects: &[egui_software::PixelRect]) -> Option<egui_software::PixelRect> {
-    let area = |rect: &egui_software::PixelRect| {
-        i64::from(rect.max_x - rect.min_x) * i64::from(rect.max_y - rect.min_y)
-    };
-    let whole = rects
+fn bounding_rect(rects: &[egui_software::PixelRect]) -> Option<egui_software::PixelRect> {
+    rects
         .iter()
         .copied()
         .reduce(|a, b| egui_software::PixelRect {
@@ -272,8 +268,7 @@ fn in_one_piece(rects: &[egui_software::PixelRect]) -> Option<egui_software::Pix
             min_y: a.min_y.min(b.min_y),
             max_x: a.max_x.max(b.max_x),
             max_y: a.max_y.max(b.max_y),
-        })?;
-    (area(&whole) <= 2 * rects.iter().map(area).sum::<i64>()).then_some(whole)
+        })
 }
 
 /// Track the app's own visibility request, so eframe's first-frame reveal cannot
@@ -302,6 +297,36 @@ mod platform_surface {
         Graphics::Gdi,
     };
     use winit::window::Window;
+
+    use super::super::swap_chain::{Picture, SwapChain};
+
+    /// From this size on, a window gets a swap chain, see [`super::super::swap_chain`]. Copies of
+    /// smaller pictures are done before Windows reads them, also on a PC that is several times
+    /// slower than the one where that was measured.
+    const MIN_SWAP_CHAIN_PIXELS: u64 = 1_500_000;
+
+    /// How the pictures of a window reach the screen.
+    enum Output {
+        /// `BitBlt`, until the window gets large.
+        Copy,
+
+        /// `BitBlt`, because there is no swap chain on this PC.
+        CopyOnly,
+
+        SwapChain(SwapChain),
+
+        /// The window had a swap chain and needs a new one. `BitBlt` no longer works.
+        LostSwapChain,
+    }
+
+    impl Output {
+        /// Free the swap chain, if there is one.
+        fn release(&mut self) {
+            if matches!(self, Self::SwapChain(_)) {
+                *self = Self::LostSwapChain;
+            }
+        }
+    }
 
     /// Upper bound on buffer allocation (64 megapixels = 256 MiB, well above dual-8K).
     const MAX_BUFFER_PIXELS: usize = 64 * 1024 * 1024;
@@ -488,6 +513,11 @@ mod platform_surface {
             u8::from(self.presented)
         }
 
+        fn pixels(&self) -> &[u32] {
+            // SAFETY: as in `pixels_mut`, but only `&self` is borrowed. GDI does not write to them.
+            unsafe { slice::from_raw_parts(self.pixels.as_ptr(), self.len) }
+        }
+
         pub(super) fn pixels_mut(&mut self) -> &mut [u32] {
             // CLEARCPU (#13): GDI may still hold the last present in its per-thread batch, and
             // reads the bitmap only when it runs it. Windows requires this flush before the
@@ -507,6 +537,7 @@ mod platform_surface {
     pub(super) struct FrameBuffer<'a> {
         hwnd: HWND,
         buffer: &'a mut Win32Buffer,
+        output: &'a mut Output,
     }
 
     impl FrameBuffer<'_> {
@@ -523,96 +554,119 @@ mod platform_surface {
             self.buffer.pixels_mut()
         }
 
-        /// Blit `rects` from the DIB buffer to the window DC, checking `BitBlt`'s return value
-        /// and validating only regions that actually succeeded.
+        /// Show the frame. Only `rects` changed since the last one.
+        ///
+        /// Validates the whole window or `rects`, but only after they were shown.
         pub(super) fn present_rects(
-            self,
+            mut self,
             rects: &[egui_software::PixelRect],
             validate_full: bool,
         ) -> Result<(), String> {
+            // The frame ends up in the window as a whole, or not at all.
+            self.buffer.presented = false;
+            let max_x = i32::try_from(self.buffer.width).unwrap_or(i32::MAX);
+            let max_y = i32::try_from(self.buffer.height).unwrap_or(i32::MAX);
+            if let Some(changed) = super::bounding_rect(rects) {
+                let changed = RECT {
+                    left: changed.min_x.clamp(0, max_x),
+                    top: changed.min_y.clamp(0, max_y),
+                    right: changed.max_x.clamp(0, max_x),
+                    bottom: changed.max_y.clamp(0, max_y),
+                };
+                self.update_output();
+                if let Output::SwapChain(chain) = self.output {
+                    let picture = Picture {
+                        pixels: self.buffer.pixels(),
+                        stride: self.buffer.allocated.0,
+                        size: (self.buffer.width, self.buffer.height),
+                    };
+                    if let Err(err) = chain.show(&picture, changed) {
+                        self.output.release();
+                        return Err(err);
+                    }
+                } else if matches!(self.output, Output::LostSwapChain) {
+                    return Err("the swap chain was lost".to_owned());
+                } else {
+                    self.blit(changed)?;
+                }
+                let valid = if validate_full {
+                    ptr::null()
+                } else {
+                    &raw const changed
+                };
+                // SAFETY: `self.hwnd` is valid on this thread, and `changed` is still alive.
+                unsafe { Gdi::ValidateRect(self.hwnd, valid) };
+            }
+            self.buffer.presented = true;
+            Ok(())
+        }
+
+        /// Create the swap chain if the window needs one.
+        fn update_output(&mut self) {
+            let size = (self.buffer.width, self.buffer.height);
+            let large = MIN_SWAP_CHAIN_PIXELS <= u64::from(size.0) * u64::from(size.1);
+            let lost = matches!(self.output, Output::LostSwapChain);
+            if lost || (large && matches!(self.output, Output::Copy)) {
+                match SwapChain::new(self.hwnd, size) {
+                    Ok(chain) => *self.output = Output::SwapChain(chain),
+                    Err(err) if lost => log::warn!("software renderer: no new swap chain: {err}"),
+                    Err(err) => {
+                        log::info!("software renderer: scrolling may tear, no swap chain: {err}");
+                        *self.output = Output::CopyOnly;
+                    }
+                }
+            }
+        }
+
+        /// Copy a part of the frame to the window.
+        fn blit(&self, area: RECT) -> Result<(), String> {
+            let (width, height) = (area.right - area.left, area.bottom - area.top);
             // Acquire a fresh DC per present rather than holding a common DC across frames or
             // display-mode changes.
             // SAFETY: `self.hwnd` is valid on this thread.
             let window_dc = unsafe { Gdi::GetDC(self.hwnd) };
             if window_dc.is_null() {
-                self.buffer.presented = false;
                 return Err(format!(
                     "GetDC returned null during present: {}",
                     std::io::Error::last_os_error()
                 ));
             }
-
-            let whole = super::in_one_piece(rects);
-            let rects = whole.as_ref().map_or(rects, slice::from_ref);
-
-            let max_w = i32::try_from(self.buffer.width).unwrap_or(i32::MAX);
-            let max_h = i32::try_from(self.buffer.height).unwrap_or(i32::MAX);
-            for rect in rects.iter().copied() {
-                let min_x = rect.min_x.clamp(0, max_w);
-                let min_y = rect.min_y.clamp(0, max_h);
-                let max_x = rect.max_x.clamp(0, max_w);
-                let max_y = rect.max_y.clamp(0, max_h);
-                let width = max_x - min_x;
-                let height = max_y - min_y;
-                if width <= 0 || height <= 0 {
-                    continue;
-                }
-                // SAFETY: `window_dc` and `self.buffer.dc` are valid DCs and the rectangle is
-                // clamped to the allocated DIB dimensions.
-                let ok = unsafe {
-                    Gdi::BitBlt(
-                        window_dc,
-                        min_x,
-                        min_y,
-                        width,
-                        height,
-                        self.buffer.dc,
-                        min_x,
-                        min_y,
-                        Gdi::SRCCOPY,
-                    )
-                };
-                if ok == 0 {
-                    let err = std::io::Error::last_os_error();
-                    // SAFETY: Always release the common window DC before returning.
-                    unsafe {
-                        Gdi::ReleaseDC(self.hwnd, window_dc);
-                    }
-                    self.buffer.presented = false;
-                    return Err(format!(
-                        "BitBlt({min_x},{min_y} {width}x{height}) failed: {err}"
-                    ));
-                }
-                if !validate_full {
-                    let valid = RECT {
-                        left: min_x,
-                        top: min_y,
-                        right: max_x,
-                        bottom: max_y,
-                    };
-                    // SAFETY: Validates only the rectangle whose pixels were just blitted.
-                    unsafe {
-                        Gdi::ValidateRect(self.hwnd, &raw const valid);
-                    }
-                }
-            }
-
-            // SAFETY: Release the common window DC.
+            // SAFETY: `window_dc` and `self.buffer.dc` are valid DCs and the caller clamped `area`
+            // to the DIB.
+            let ok = unsafe {
+                Gdi::BitBlt(
+                    window_dc,
+                    area.left,
+                    area.top,
+                    width,
+                    height,
+                    self.buffer.dc,
+                    area.left,
+                    area.top,
+                    Gdi::SRCCOPY,
+                )
+            };
+            let err = std::io::Error::last_os_error();
+            // SAFETY: releases the common window DC, once.
             unsafe {
                 Gdi::ReleaseDC(self.hwnd, window_dc);
-                if validate_full {
-                    Gdi::ValidateRect(self.hwnd, ptr::null());
-                }
                 // Now, and not whenever the batch of this thread is full.
                 Gdi::GdiFlush();
             }
-            self.buffer.presented = true;
+            if ok == 0 {
+                return Err(format!(
+                    "BitBlt({},{} {width}x{height}) failed: {err}",
+                    area.left, area.top
+                ));
+            }
             Ok(())
         }
     }
 
     pub(super) struct SurfaceState {
         hwnd: HWND,
+        /// Dropped before the window that it belongs to.
+        output: Output,
         _window: Arc<Window>,
         buffer: Option<Win32Buffer>,
         pub(super) size: (u32, u32),
@@ -647,6 +701,7 @@ mod platform_surface {
             }
             Ok(Self {
                 hwnd,
+                output: Output::Copy,
                 _window: Arc::clone(window),
                 buffer: None,
                 size: (0, 0),
@@ -671,7 +726,19 @@ mod platform_surface {
             Ok(FrameBuffer {
                 hwnd: self.hwnd,
                 buffer,
+                output: &mut self.output,
             })
+        }
+
+        /// Free the memory of a window that stays hidden. Returns whether there was any.
+        ///
+        /// This keeps the surface, because it knows whether `BitBlt` still works.
+        pub(super) fn suspend(slot: &mut Option<Self>) -> bool {
+            let Some(surface) = slot else {
+                return false;
+            };
+            surface.output.release();
+            surface.buffer.take().is_some()
         }
 
         /// Query the OS update region (`GetUpdateRect`) before `DefWindowProcW` validates it.
@@ -736,6 +803,7 @@ mod platform_surface {
                 let mut frame = FrameBuffer {
                     hwnd: ptr::null_mut(),
                     buffer,
+                    output: &mut Output::CopyOnly,
                 };
                 let stride = frame.stride();
                 let mut target =
@@ -887,6 +955,11 @@ mod platform_surface {
                 .buffer_mut()
                 .map_err(|err| format!("softbuffer buffer: {err}"))?;
             Ok(FrameBuffer { buffer })
+        }
+
+        /// Free the surface of a window that stays hidden. Returns whether there was one.
+        pub(super) fn suspend(slot: &mut Option<Self>) -> bool {
+            slot.take().is_some()
         }
 
         #[expect(clippy::unused_self)]
@@ -1178,7 +1251,7 @@ impl SoftwareWinitRunning<'_> {
                     .request_repaint_after(self.residency.remaining_grace(now));
             }
             ResidencyAction::Suspend => {
-                let dropped = self.surface.borrow_mut().take().is_some();
+                let dropped = SurfaceState::suspend(&mut self.surface.borrow_mut());
                 self.presented_while_visible = false;
                 if dropped || !was_suspended {
                     log::debug!("Released the software surface after the grace");
@@ -1935,28 +2008,18 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn neighboring_rects_are_copied_in_one_piece() {
+    fn all_changes_are_copied_in_one_piece() {
         let rect = |min_x, min_y, max_x, max_y| egui_software::PixelRect {
             min_x,
             min_y,
             max_x,
             max_y,
         };
-        let whole = |rects: &[_]| super::in_one_piece(rects);
-
-        // Lines of a scrolled text, each with another length.
-        let lines = [
-            rect(0, 0, 640, 64),
-            rect(0, 64, 320, 128),
-            rect(0, 128, 512, 192),
-        ];
-        assert_eq!(whole(&lines), Some(rect(0, 0, 640, 192)));
-        assert_eq!(whole(&lines[..1]), Some(lines[0]));
-
-        // A spinner in one corner and a text cursor in the other one.
-        let corners = [rect(0, 0, 64, 64), rect(3000, 2000, 3064, 2064)];
-        assert_eq!(whole(&corners), None);
-        assert_eq!(whole(&[]), None);
+        // The columns of a scrolled table, with a lot of space in between.
+        let columns = [rect(0, 64, 320, 192), rect(3000, 0, 3064, 256)];
+        assert_eq!(super::bounding_rect(&columns), Some(rect(0, 0, 3064, 256)));
+        assert_eq!(super::bounding_rect(&columns[..1]), Some(columns[0]));
+        assert_eq!(super::bounding_rect(&[]), None);
     }
     use egui_software::PixelRect;
 
