@@ -5,6 +5,11 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 
 ## Unreleased
 
+### Added
+
+- **Guide for Windows apps:** [The CPU renderer in Windows apps](docs/cpu-renderer-on-windows.md)
+  explains how to get native looking text and smooth scrolling, and what does not work.
+
 ## 0.38.1-clearcpu.13 - 2026-12-28
 
 ### Improved

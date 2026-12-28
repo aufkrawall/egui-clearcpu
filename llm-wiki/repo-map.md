@@ -9,6 +9,7 @@ Only what the fork adds or changes. `git diff --stat <base>..clearcpu` is the au
 | Path | Role |
 | --- | --- |
 | `crates/egui_software/` | CPU rasterizer: text blits, rect/line/triangle fills, curves, damage tracking (`curves.rs`, `damage.rs`, `math.rs`, `raster.rs`, `span.rs`, `text.rs`) |
+| `docs/cpu-renderer-on-windows.md` | guide for apps that use the CPU renderer on Windows |
 | `crates/eframe/src/native/swap_chain.rs` | shows the pictures of the CPU renderer on Windows without tearing |
 | `crates/egui_software/src/parallel.rs` | paints large changes with several threads |
 | `crates/eframe/src/native/software_integration.rs` | eframe backend for it; adapted from `glow_integration.rs` |

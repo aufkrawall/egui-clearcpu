@@ -36,7 +36,9 @@
 > epaint_default_fonts = { git = "https://github.com/aufkrawall/egui-clearcpu", tag = "0.38.1-clearcpu.13" }
 > ```
 >
-> Select the CPU renderer with `NativeOptions::renderer`. Sub-pixel text is off by default; see
+> Select the CPU renderer with `NativeOptions::renderer`.
+> [The CPU renderer in Windows apps](docs/cpu-renderer-on-windows.md) explains how to get native
+> looking text and smooth scrolling, and what to avoid. Sub-pixel text is off by default; see
 > [when an app may turn it on](llm-wiki/render-pipeline.md#what-the-app-has-to-decide). Pin a tag
 > or commit: the branch is rebased onto newer egui versions.
 >
