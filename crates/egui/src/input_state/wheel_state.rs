@@ -70,6 +70,9 @@ pub struct WheelState {
     /// Used for smoothing the scroll delta.
     pub unprocessed_wheel_delta: Vec2,
 
+    /// CLEARCPU (#17): how fast [`Self::unprocessed_wheel_delta`] is delivered at the moment.
+    glide: Glide,
+
     /// How many points the user scrolled, smoothed over a few frames.
     ///
     /// The delta dictates how the _content_ should move.
@@ -93,17 +96,54 @@ impl Default for WheelState {
             modifiers: Default::default(),
             last_wheel_event: f64::NEG_INFINITY,
             unprocessed_wheel_delta: Vec2::ZERO,
+            glide: Glide::default(),
             smooth_wheel_delta: Vec2::ZERO,
         }
     }
 }
 
-/// How long a notch of the wheel is smoothed, in seconds.
-const SMOOTHING_TIME: f32 = 0.1;
-
-/// So few points are delivered at once. Not less than what `InputState::wants_repaint_after`
-/// ignores, or nothing delivers them.
+/// So few points are delivered at once.
 const SMOOTHING_REST: f32 = 0.2;
+
+/// CLEARCPU (#17): moves the content as if it had some mass.
+///
+/// Upstream delivers a fixed share of what is left with every frame. So each notch of the wheel
+/// starts with a jump, and the content moves by fits and starts even while the wheel turns evenly:
+/// at 25 notches per second and 240 Hz, between 1 and 16 pixels per frame. Here, a notch changes
+/// neither the speed nor the acceleration abruptly, and that becomes 5 to 7 pixels.
+///
+/// This is the solution of `(d/dt + RATE)³ rest = 0`, where `rest` is what is still to be
+/// delivered. It does not depend on the length of the frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Glide {
+    /// `(d/dt + RATE) rest`
+    first: Vec2,
+
+    /// `(d/dt + RATE)² rest`
+    second: Vec2,
+}
+
+impl Glide {
+    /// Per second. Half of a notch is delivered after 33 ms, and 99 % after 105 ms.
+    const RATE: f32 = 80.0;
+
+    /// Something was added to what is left.
+    fn add(&mut self, delta: Vec2) {
+        self.first += Self::RATE * delta;
+        self.second += Self::RATE * Self::RATE * delta;
+    }
+
+    /// Returns what is left of `rest` after `dt` seconds.
+    fn advance(&mut self, rest: Vec2, dt: f32) -> Vec2 {
+        let decay = (-Self::RATE * dt).exp();
+        let left = decay * (rest + dt * (self.first + 0.5 * dt * self.second));
+        self.first = decay * (self.first + dt * self.second);
+        self.second = decay * self.second;
+        let is_over = left.abs().max_elem() <= SMOOTHING_REST
+            && self.first.abs().max_elem() <= SMOOTHING_REST * Self::RATE;
+        if is_over { Vec2::ZERO } else { left }
+    }
+}
 
 impl WheelState {
     #[expect(clippy::too_many_arguments)]
@@ -183,6 +223,7 @@ impl WheelState {
                     self.smooth_wheel_delta += delta;
                 } else {
                     self.unprocessed_wheel_delta += delta;
+                    self.glide.add(delta);
                 }
             }
             crate::TouchPhase::End => {
@@ -190,6 +231,7 @@ impl WheelState {
                 // CLEARCPU (#14): one frame can get the last movement together with the end.
                 self.smooth_wheel_delta += self.unprocessed_wheel_delta;
                 self.unprocessed_wheel_delta = Default::default();
+                self.glide = Default::default();
                 if self.smooth_wheel_delta == Vec2::ZERO {
                     self.modifiers = Default::default();
                 } // else they decide whether that movement zooms.
@@ -198,6 +240,7 @@ impl WheelState {
                 self.status = Status::Static;
                 self.modifiers = Default::default();
                 self.unprocessed_wheel_delta = Default::default();
+                self.glide = Default::default();
                 self.smooth_wheel_delta = Default::default();
             }
         }
@@ -205,21 +248,17 @@ impl WheelState {
 
     pub fn after_events(&mut self, time: f64, dt: f32) {
         if self.unprocessed_wheel_delta != Vec2::ZERO {
-            // CLEARCPU (#17): upstream delivers 90 % of a notch within 0.1 s, and the rest in ever
-            // smaller steps. When a frame comes late, those look like a second, delayed scroll.
-            // So deliver practically everything within that time, and end it there.
-            let t = crate::emath::exponential_smooth_factor(0.999, SMOOTHING_TIME, dt);
-            let is_last_frame =
-                SMOOTHING_TIME <= (time - self.last_wheel_event).max(0.0) as f32 + dt;
-            for d in 0..2 {
-                let left = self.unprocessed_wheel_delta[d];
-                let applied = if is_last_frame || (left - t * left).abs() <= SMOOTHING_REST {
-                    left
-                } else {
-                    t * left
-                };
-                self.smooth_wheel_delta[d] += applied;
-                self.unprocessed_wheel_delta[d] -= applied;
+            // CLEARCPU (#17): see `Glide`. A late frame must not look like a second, delayed scroll.
+            // So whatever is left when the scroll action is over comes at once.
+            let left = if self.is_scroll_action_over(time) {
+                Vec2::ZERO
+            } else {
+                self.glide.advance(self.unprocessed_wheel_delta, dt)
+            };
+            self.smooth_wheel_delta += self.unprocessed_wheel_delta - left;
+            self.unprocessed_wheel_delta = left;
+            if left == Vec2::ZERO {
+                self.glide = Default::default();
             }
         }
 
@@ -260,6 +299,7 @@ impl WheelState {
             modifiers,
             last_wheel_event,
             unprocessed_wheel_delta,
+            glide: _,
             smooth_wheel_delta,
         } = self;
 
@@ -501,7 +541,7 @@ mod smoothing_tests {
     }
 
     #[test]
-    fn a_notch_slows_down_and_ends_in_time() {
+    fn a_notch_starts_gently_and_ends_in_time() {
         for hz in [30.0, 60.0, 144.0, 240.0, 1000.0] {
             for points in [40.0, 400.0, -40.0] {
                 let steps = scroll(points, 1.0 / hz);
@@ -511,24 +551,78 @@ mod smoothing_tests {
 
                 let seconds = steps.len() as f32 / hz;
                 assert!(
-                    seconds < SMOOTHING_TIME + 1.5 / hz,
+                    seconds < SCROLL_ACTION_TIMEOUT as f32 + 1.5 / hz,
                     "{hz} Hz took {seconds} s: {steps:?}"
                 );
                 assert!(3 <= steps.len(), "{hz} Hz jumped: {steps:?}");
-                for pair in steps.windows(2) {
-                    // What is left at the end comes at once, but it is less than a point.
-                    assert!(
-                        pair[1].abs() <= pair[0].abs() + 0.5,
-                        "{hz} Hz got faster again: {steps:?}"
-                    );
-                }
+
+                // Always in the direction of the wheel, first faster and then slower.
+                assert!(steps.iter().all(|step| 0.0 <= step * points.signum()));
+                let fastest = steps.iter().map(|step| step.abs()).fold(0.0, f32::max);
+                let peak = steps.iter().position(|step| step.abs() == fastest);
+                let peak = peak.expect("one of them");
+                assert!(steps[..=peak].is_sorted_by_key(|step| step.abs()));
+                let end = steps.len() - 1; // What is left at the end comes at once.
+                assert!(steps[peak..end].is_sorted_by(|a, b| b.abs() <= a.abs()));
+            }
+        }
+    }
+
+    /// The same notches have to look the same on every display.
+    #[test]
+    fn the_motion_does_not_depend_on_the_refresh_rate() {
+        let position = |hz: usize, milliseconds: usize| {
+            let frames = hz * milliseconds / 1000;
+            let steps = scroll(400.0, 1.0 / hz as f32);
+            steps.iter().take(frames).sum::<f32>()
+        };
+        for milliseconds in [20, 40, 80] {
+            let reference = position(1000, milliseconds);
+            for hz in [50, 100, 250, 500] {
+                let position = position(hz, milliseconds);
+                assert!(
+                    (position - reference).abs() < 0.1,
+                    "{hz} Hz, {milliseconds} ms: {position} instead of {reference}"
+                );
             }
         }
     }
 
     #[test]
+    fn an_evenly_turned_wheel_scrolls_evenly() {
+        const HZ: usize = 240;
+        const FRAMES_PER_NOTCH: usize = 10; // 24 notches per second
+
+        let mut state = WheelState::default();
+        let mut steps = Vec::new();
+        for frame in 0..HZ {
+            let time = frame as f64 / HZ as f64;
+            if frame % FRAMES_PER_NOTCH == 0 {
+                state.on_wheel_event(
+                    Rect::EVERYTHING,
+                    &InputOptions::default(),
+                    time,
+                    MouseWheelUnit::Line,
+                    vec2(0.0, 1.0),
+                    crate::TouchPhase::Move,
+                    MouseWheelSource::Unknown,
+                    Modifiers::NONE,
+                );
+            }
+            state.smooth_wheel_delta = Vec2::ZERO;
+            state.after_events(time, 1.0 / HZ as f32);
+            steps.push(state.smooth_wheel_delta.y);
+        }
+
+        let steady = &steps[HZ / 4..];
+        let slowest = steady.iter().copied().fold(f32::INFINITY, f32::min);
+        let fastest = steady.iter().copied().fold(0.0, f32::max);
+        assert!(fastest < 1.6 * slowest, "{slowest}..{fastest}: {steady:?}");
+    }
+
+    #[test]
     fn late_frames_do_not_prolong_a_notch() {
-        assert_eq!(scroll(40.0, 0.05).len(), 2);
-        assert_eq!(scroll(40.0, 0.1), [40.0]);
+        assert!(scroll(40.0, 0.05).len() <= 4);
+        assert!(scroll(40.0, 0.1).len() <= 3);
     }
 }

@@ -717,7 +717,7 @@ impl InputState {
             return Some(Duration::ZERO);
         }
 
-        if self.wheel.unprocessed_wheel_delta.abs().max_elem() > 0.2 {
+        if self.wheel.unprocessed_wheel_delta != Vec2::ZERO {
             // CLEARCPU (#14): one frame per display refresh is enough for smoothing.
             let delay = self.predicted_dt.at_least(0.001).at_most(0.1);
             return Some(Duration::from_secs_f32(delay));

@@ -417,15 +417,17 @@ instead of 148 ms. After `prepare` a hidden window's first frame takes 5 ms inst
 
 ### 17. `egui`: a notch of the wheel ends cleanly
 
-Upstream delivers 90 % of a notch within 0.1 s and the rest in ever smaller steps. When a frame
-comes late, those look like a second, delayed scroll.
+Upstream delivers a fixed share of what is left with every frame: 90 % of a notch within 0.1 s and
+the rest in ever smaller steps. When a frame comes late, those look like a second, delayed scroll.
+Each notch also starts with a jump, so the content moves by fits and starts even while the wheel
+turns evenly: 3 to 19 pixels per refresh at 144 Hz and 25 notches per second. Now it is 8 to 13.
 
 | File | Change | Why |
 | --- | --- | --- |
-| `crates/egui/src/input_state/wheel_state.rs` | 99.9 % within 0.1 s after the last wheel event, then the rest at once. A rest of 0.2 points or less is delivered immediately | A notch is over when it looks like it. |
+| `crates/egui/src/input_state/wheel_state.rs` | `Glide`: a critically damped motion of third order, solved exactly for any frame time. Half of a notch after 33 ms, 99 % after 105 ms. A rest of 0.2 points or less, and whatever is left when the scroll action is over, is delivered at once | Speed and acceleration change without a jump, equally on every display, and a notch is over when it looks like it. |
 | `crates/egui/src/input_state/mod.rs` | `wheel_smoothing_dt`: the smoothing uses the measured time instead of the predicted one, except in the first frame of a notch | The frames are requested with a delay, so `stable_dt` hides that they came late. |
 
-**Coverage:** `wheel_state::smoothing_tests` for several refresh rates, late frames, and
+**Coverage:** `wheel_state::smoothing_tests` for several refresh rates, an evenly turned wheel, late frames, and
 `crates/egui/tests/wheel_pacing.rs`.
 
 ### 18. `eframe`: frame-clock the CPU renderer on Wayland

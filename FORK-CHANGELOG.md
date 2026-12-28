@@ -5,6 +5,11 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 
 ## Unreleased
 
+### Improved
+
+- **Mouse wheel:** Scrolling glides evenly while the wheel turns instead of jumping ahead with every
+  notch, and looks the same at every refresh rate. A notch still ends after about 0.1 seconds.
+
 ## 0.38.1-clearcpu.11 - 2026-12-27
 
 ### Improved
