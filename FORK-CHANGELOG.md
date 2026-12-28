@@ -5,6 +5,8 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 
 ## Unreleased
 
+## 0.38.1-clearcpu.12 - 2026-12-28
+
 ### Improved
 
 - **CPU renderer, smooth motion on Windows:** Scrolling, dragging and animations draw exactly one frame

@@ -1,6 +1,6 @@
 # Recent Log
 
-## 2026-12-28 - Even motion for the CPU renderer on Windows
+## 2026-12-28 - Even motion for the CPU renderer on Windows (0.38.1-clearcpu.12)
 
 Reported as juddering, ghosting text while scrolling on a 240 Hz OLED display. Measured at 144 Hz.
 
@@ -13,7 +13,8 @@ Reported as juddering, ghosting text while scrolling on a 240 Hz OLED display. M
 - **When measuring:** the window has to be the active one. With G-SYNC, another program in front can
   control the refresh; then it varied between 7 and 20 ms, whatever the test window did.
 - Repaints also arrive in Windows' own loop of a window move, at the full rate.
-- Not measured: 240 Hz, several monitors, remote sessions. A maximized window on a fast 4K display can
+- The judder is gone on the 240 Hz OLED display as well (seen, not measured). Not measured: several
+  monitors, remote sessions. A maximized window on a fast 4K display can
   need more than one refresh per frame (about 3.6 ms at 3400x1900); it then runs at half the rate.
 
 ## 2026-12-27 - Frame limit for the CPU renderer on Windows (0.38.1-clearcpu.11)
