@@ -300,18 +300,14 @@ mod platform_surface {
 
     use super::super::swap_chain::{Picture, SwapChain};
 
-    /// From this size on, a window gets a swap chain, see [`super::super::swap_chain`]. Copies of
-    /// smaller pictures are done before Windows reads them, also on a PC that is several times
-    /// slower than the one where that was measured.
-    const MIN_SWAP_CHAIN_PIXELS: u64 = 1_500_000;
-
     /// How the pictures of a window reach the screen.
     enum Output {
-        /// `BitBlt`, until the window gets large.
-        Copy,
+        /// Nothing was shown yet.
+        New,
 
-        /// `BitBlt`, because there is no swap chain on this PC.
-        CopyOnly,
+        /// `BitBlt`, because there is no swap chain on this PC. It can tear at every window size, see
+        /// [`super::super::swap_chain`].
+        Copy,
 
         SwapChain(SwapChain),
 
@@ -601,18 +597,17 @@ mod platform_surface {
             Ok(())
         }
 
-        /// Create the swap chain if the window needs one.
+        /// Create the swap chain if the window has none.
         fn update_output(&mut self) {
             let size = (self.buffer.width, self.buffer.height);
-            let large = MIN_SWAP_CHAIN_PIXELS <= u64::from(size.0) * u64::from(size.1);
             let lost = matches!(self.output, Output::LostSwapChain);
-            if lost || (large && matches!(self.output, Output::Copy)) {
+            if lost || matches!(self.output, Output::New) {
                 match SwapChain::new(self.hwnd, size) {
                     Ok(chain) => *self.output = Output::SwapChain(chain),
                     Err(err) if lost => log::warn!("software renderer: no new swap chain: {err}"),
                     Err(err) => {
                         log::info!("software renderer: scrolling may tear, no swap chain: {err}");
-                        *self.output = Output::CopyOnly;
+                        *self.output = Output::Copy;
                     }
                 }
             }
@@ -701,7 +696,7 @@ mod platform_surface {
             }
             Ok(Self {
                 hwnd,
-                output: Output::Copy,
+                output: Output::New,
                 _window: Arc::clone(window),
                 buffer: None,
                 size: (0, 0),
@@ -803,7 +798,7 @@ mod platform_surface {
                 let mut frame = FrameBuffer {
                     hwnd: ptr::null_mut(),
                     buffer,
-                    output: &mut Output::CopyOnly,
+                    output: &mut Output::Copy,
                 };
                 let stride = frame.stride();
                 let mut target =
@@ -833,6 +828,55 @@ mod platform_surface {
                 assert_eq!(slot.as_ref().map(Win32Buffer::age), Some(1));
             }
             assert_eq!(kept, 3, "steps of a drag share a buffer");
+        }
+
+        /// `BitBlt` tears at every size, so small windows need the swap chain as well.
+        #[test]
+        fn a_small_window_gets_a_swap_chain() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WS_POPUP,
+            };
+
+            // SAFETY: the class belongs to Windows and the strings end with a zero.
+            let window = unsafe {
+                CreateWindowExW(
+                    0,
+                    windows_sys::w!("Static"),
+                    windows_sys::w!(""),
+                    WS_POPUP, // not visible
+                    0,
+                    0,
+                    300,
+                    200,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            };
+            assert!(!window.is_null(), "no window");
+            let (w, h) = NonZeroU32::new(300)
+                .zip(NonZeroU32::new(200))
+                .expect("not zero");
+            let mut slot = None;
+            Win32Buffer::fit(&mut slot, w, h).expect("GDI gives us a small bitmap");
+            let mut output = Output::New;
+            let frame = FrameBuffer {
+                hwnd: window,
+                buffer: slot.as_mut().expect("just made"),
+                output: &mut output,
+            };
+            let everything = egui_software::PixelRect {
+                min_x: 0,
+                min_y: 0,
+                max_x: 300,
+                max_y: 200,
+            };
+            assert_eq!(frame.present_rects(&[everything], true), Ok(()));
+            assert!(matches!(output, Output::SwapChain(_)));
+            drop(output);
+            // SAFETY: created above, on this thread.
+            unsafe { DestroyWindow(window) };
         }
     }
 }

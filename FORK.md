@@ -598,19 +598,31 @@ one, two, three and five threads. The bands have unit tests in `parallel.rs`. Ti
 | File | Change | Why |
 | --- | --- | --- |
 | `crates/eframe/src/native/swap_chain.rs` | **new**: `SwapChain` shows pictures through a flip-model swap chain of WARP, called through hand-written COM tables | Windows starts to read a window about 1 ms after `BitBlt` starts to write to it. A copy of 3840x2088 pixels takes 1.5 ms. |
-| `crates/eframe/src/native/software_integration.rs` | windows from 1.5 million pixels on get a swap chain; `BitBlt` copies everything that changed at once | Up to 12 separate copies per frame showed old and new parts of a scrolled list together. |
-| `crates/eframe/Cargo.toml` | `windows-sys` feature `Win32_System_LibraryLoader` | `d3d11.dll` is loaded only when it is needed. |
+| `crates/eframe/src/native/software_integration.rs` | every window gets a swap chain with its first picture; without WARP, `BitBlt` copies everything that changed at once | Up to 12 separate copies per frame showed old and new parts of a scrolled list together. |
+| `crates/eframe/Cargo.toml` | `windows-sys` features `Win32_System_LibraryLoader` and `Win32_System_Threading` | `d3d11.dll` is loaded only when it is needed. Waiting for Windows. |
 
 - WARP runs on the CPU and only copies here; the painter still draws. The graphics driver is not
   loaded. A swap chain of the driver was as fast, but took 112 MB more private memory.
+- Until `.13`, only windows from 1.5 million pixels on had a swap chain. Smaller ones tore less often,
+  but they did. For a small window it costs about 1 MB of memory and once 10 to 18 ms.
 - Without WARP, the window keeps `BitBlt`. Once a window had a swap chain, `BitBlt` no longer works
   on it. So a surface remembers that while its window is hidden and its memory is freed.
+- Nothing keeps WARP from writing to a buffer that Windows still reads. Until `.13`, a large window tore
+  because of that when it was shown again after it had been hidden or covered, about once each time.
+  So `SwapChain::show` waits until Windows reports the last picture as shown (frame latency object, one
+  picture at most, sync interval 1). Both are needed: without the sync interval, Windows reports a
+  picture as shown too early, and without the wait, up to 90 % of the pictures tore. A third buffer
+  instead of the wait made it rare, but did not prevent it.
+- The wait took 0.2 to 0.4 ms on average and 6.5 ms at most (143 Hz). If input repaints faster than the
+  display refreshes, a picture can be shown up to one refresh later than before. If Windows reports
+  nothing for 100 ms, the picture is shown anyway, and later ones do not wait until it caught up.
 - The buffers take turns. Each picture also uploads what changed with the one before.
 - Not used: `UpdateLayeredWindow` on a child window. It does not tear either, but takes 1 ms longer
   for each frame and needs an entry in the manifest of the app.
 
 **Coverage:** `swap_chain::tests` shows pictures of changing size in a hidden window, which calls every
-function of the COM tables. Tearing was measured with the desktop duplication API, in another process
+function of the COM tables. `a_small_window_gets_a_swap_chain` covers the choice, and
+`a_buffer_is_free_only_after_every_picture_was_shown` the counting of reports. Tearing was measured with the desktop duplication API, in another process
 than the one that shows the pictures (pictures of one grey level each, 144 Hz):
 
 | Copy | torn |
@@ -619,6 +631,23 @@ than the one that shows the pictures (pictures of one grey level each, 144 Hz):
 | 2560x1440, `BitBlt` in one piece | 0 % |
 | 3840x2088, `BitBlt` in one piece, started 2 / 3 / 5 ms after the refresh | 1.8 / 0.9 / 30 % |
 | 3840x2088, WARP, the same | 0.3 / 0.3 / 0 % |
+
+A second measurement gave every present a number, which was written into columns of the picture, and
+compared each picture on the screen with the presents up to that number. It covers partly changed
+pictures as well (143 Hz, present shifted by 0 to 7 ms, or several presents per refresh):
+
+| Window | torn |
+| --- | --- |
+| 3840x2054, `BitBlt` | 3 of 601 |
+| 1458x944, `BitBlt`, one present per refresh | 3 of 1,044 |
+| 1458x944, `BitBlt`, several presents per refresh | 10 of 1,151 |
+| 2978x1844, WARP without the wait, hidden and shown again and again | 49 of 1,117 |
+| 2978x1844, WARP without the wait, covered and uncovered | 21 of 662 |
+| 2978x1844, WARP, both of these | 0 of 3,881 |
+| all sizes, WARP, scrolled, resized, moved, minimized, with busy CPU cores | 0 of about 18,000 |
+
+The missing wait may also explain the 0.3 % that the first measurement showed for WARP. Not measured:
+several monitors, remote sessions, a display that is asleep, and other versions of Windows than 11.
 
 ## Rebase runbook
 

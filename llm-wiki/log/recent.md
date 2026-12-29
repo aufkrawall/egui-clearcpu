@@ -1,5 +1,22 @@
 # Recent Log
 
+## 2026-12-29 - Swap chain for windows of every size, and waiting for its buffers
+
+- One `BitBlt` per frame also tears in small windows: 3 of 1,044 pictures at 1458x944 with one present per
+  refresh, 10 of 1,151 with several. The limit of 1.5 million pixels rested on a measurement without
+  a single torn picture. Removed; with WARP, 0 of 6,222.
+- WARP writes to a buffer even while Windows reads it. A large window tore nearly each time it was shown
+  again after it was hidden (49 of 1,117 pictures) or covered (21 of 662). The wait for the frame latency
+  object with sync interval 1 fixes that. Three buffers without the wait still tore: 1 of 828.
+- With the wait, 0 of about 18,000 pictures in all situations that were tried.
+- **How it was measured:** a temporary patch wrote the number of each present into every 64th column of
+  the changed area and into shared memory. Another process read the screen with the desktop duplication
+  API and compared each picture with what the presents up to its highest number should have left.
+- **When measuring:** the animations of hiding and minimizing scale and fade the window, which looks like
+  tearing in the numbers. Turn them off (`DWMWA_TRANSITIONS_FORCEDISABLED`) and add a checksum.
+- Creating the swap chain takes 10 to 18 ms, once per window and after it was hidden for a while.
+- Not measured: several monitors, remote sessions, a display that is asleep, other Windows versions.
+
 ## 2026-12-28 - No tearing on Windows (0.38.1-clearcpu.13)
 
 - Cause: `present_rects` copied changes that are far apart one by one (11 % of the scrolled frames of

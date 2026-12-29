@@ -17,7 +17,7 @@ egui_software::Painter   shapes -> pixels
   |-- aligned rect       span fill
   \-- anything else      epaint tessellator -> triangle rasterizer
 eframe Renderer::Software
-  |-- Windows            own DIB section -> one BitBlt, or a WARP swap chain if large
+  |-- Windows            own DIB section -> WARP swap chain (one BitBlt if there is no WARP)
   \-- X11/Wayland/macOS  softbuffer
 ```
 
@@ -79,9 +79,12 @@ alternates two buffers, so an age of 2 is normal there.
 to paint, several threads each paint a band of rows (`parallel.rs`). Code whose result depends on where
 the clip or the target starts would show seams there. `tests/threads.rs` compares every pixel.
 
-**On Windows, copy a frame in one step.** Separate copies tear, and so does one that takes longer than
-about 1 ms. Large windows therefore use a WARP swap chain (`swap_chain.rs`), and `BitBlt` has no effect
-on a window that ever had one. Measure tearing from another process than the one that presents.
+**On Windows, never show a frame with `BitBlt` if there is another way.** Separate copies tear, and so
+does a single one now and then, at every window size. So all windows use a WARP swap chain
+(`swap_chain.rs`), and `BitBlt` has no effect on a window that ever had one. WARP does
+not wait for Windows on its own, so only write to a buffer after the last picture was reported as shown.
+Measure tearing from another process than the one that presents. The process is listed in Windows' GPU
+counters, but only for the "Microsoft Basic Render Driver", which is WARP.
 
 **Paint and present errors are not fatal.** They are logged, the surface counts as unpainted, and
 a retry follows after 50 ms. No synchronous repaint may be scheduled from inside `WM_PAINT`; it

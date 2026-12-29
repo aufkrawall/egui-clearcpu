@@ -10,6 +10,16 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 - **Guide for Windows apps:** [The CPU renderer in Windows apps](docs/cpu-renderer-on-windows.md)
   explains how to get native looking text and smooth scrolling, and what does not work.
 
+### Fixed
+
+- **CPU renderer, tearing of small windows on Windows:** Windows below 1.5 million pixels could still
+  show parts of two pictures together now and then. All windows now get finished pictures through a
+  swap chain. A small window takes about 1 MB more memory for this.
+- **CPU renderer, windows shown again on Windows:** A large window could show parts of two pictures
+  together right after it had been hidden or covered by another window. A picture is now only written
+  once Windows is done with the one before. If input arrives faster than the display refreshes, its
+  effect can be visible up to one refresh later than before.
+
 ## 0.38.1-clearcpu.13 - 2026-12-28
 
 ### Improved

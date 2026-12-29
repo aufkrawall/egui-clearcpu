@@ -2,7 +2,12 @@
 //!
 //! Windows starts to read a window about a millisecond after `BitBlt` starts to write to it. If the
 //! copy takes longer, the screen shows the upper part of the new picture above the lower part of
-//! the old one. A swap chain only ever shows finished pictures.
+//! the old one. If something else on the screen moves as well, or several pictures follow each other
+//! within a refresh, Windows can start sooner, and then a small window tears, too.
+//!
+//! A swap chain has a buffer to write to and one that is shown. But nothing keeps WARP from writing to
+//! a buffer that Windows still reads, unlike a graphics card. So [`SwapChain::show`] first waits until
+//! Windows is done with it, see [`Pending`].
 //!
 //! The swap chain belongs to WARP, the part of Windows that runs Direct3D on the CPU. So the
 //! graphics driver is not loaded, which would take more than 100 MB. WARP only copies here.
@@ -20,8 +25,11 @@ use core::{
 
 use windows_sys::{
     Win32::{
-        Foundation::{HMODULE, HWND, RECT},
-        System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+        Foundation::{CloseHandle, HANDLE, HMODULE, HWND, RECT, WAIT_OBJECT_0},
+        System::{
+            LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+            Threading::WaitForSingleObject,
+        },
     },
     core::{GUID, HRESULT},
 };
@@ -39,6 +47,8 @@ pub(super) struct Picture<'a> {
 /// Shows pictures in one window. After the first one, `BitBlt` has no effect on that window.
 pub(super) struct SwapChain {
     // In the order in which they are released.
+    shown: Shown,
+    pending: Pending,
     chain: Com,
     context: Context,
 
@@ -50,6 +60,12 @@ pub(super) struct SwapChain {
 }
 
 const BUFFERS: u32 = 2;
+
+/// `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
+const FLAGS: u32 = 0x40;
+
+/// How long to wait for Windows. It takes one refresh, unless the display is asleep.
+const MAX_WAIT_MS: u32 = 100;
 
 impl SwapChain {
     pub fn new(window: HWND, size: (u32, u32)) -> Result<Self, String> {
@@ -87,7 +103,7 @@ impl SwapChain {
             scaling: 1, // DXGI_SCALING_NONE: do not stretch the picture during a resize
             swap_effect: 3, // DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
             alpha_mode: 3, // DXGI_ALPHA_MODE_IGNORE
-            flags: 0,
+            flags: FLAGS,
         };
         let chain = factory.get("CreateSwapChainForHwnd", |this, out| {
             // SAFETY: the signature of `IDXGIFactory2::CreateSwapChainForHwnd`. The caller's
@@ -123,6 +139,8 @@ impl SwapChain {
         check("MakeWindowAssociation", result)?;
 
         Ok(Self {
+            shown: Shown::new(&chain)?,
+            pending: Pending::new(),
             chain,
             context: Context(context),
             size,
@@ -146,6 +164,8 @@ impl SwapChain {
             },
             None => (whole, whole),
         };
+        let shown = &self.shown;
+        self.pending.finish(|milliseconds| shown.wait(milliseconds));
         self.upload(picture, outdated)?;
 
         let mut dirty = changed;
@@ -155,7 +175,8 @@ impl SwapChain {
             scroll_rect: ptr::null_mut(),
             scroll_offset: ptr::null_mut(),
         };
-        // The pacing of the frames is not done here. So do not wait for the display.
+        // Each picture stays for one refresh. Without that, Windows reports it as shown at once. The
+        // call does not wait for the refresh.
         // SAFETY: the signature of `IDXGISwapChain1::Present1`.
         let result = unsafe {
             let f: unsafe extern "system" fn(
@@ -164,9 +185,10 @@ impl SwapChain {
                 u32,
                 *const PresentParameters,
             ) -> HRESULT = mem::transmute(self.chain.function(22));
-            f(self.chain.0.as_ptr(), 0, 0, &raw const parameters)
+            f(self.chain.0.as_ptr(), 1, 0, &raw const parameters)
         };
         check("Present1", result)?;
+        self.pending.add();
         self.missing = Some(changed);
         Ok(())
     }
@@ -184,7 +206,7 @@ impl SwapChain {
                 size.0,
                 size.1,
                 FORMAT_B8G8R8A8,
-                0,
+                FLAGS,
             )
         };
         check("ResizeBuffers", result)?;
@@ -248,6 +270,79 @@ impl SwapChain {
             );
         }
         Ok(())
+    }
+}
+
+/// Counts the pictures that Windows has not reported as shown yet. Once there are none, the last picture
+/// is on the screen, and the other buffer is free.
+struct Pending {
+    pictures: u32,
+
+    /// Windows did not report the last ones in time. Do not wait again until it did.
+    late: bool,
+}
+
+impl Pending {
+    fn new() -> Self {
+        Self {
+            pictures: 1, // Windows reports one more than there are pictures: at the start, it is ready.
+            late: false,
+        }
+    }
+
+    fn add(&mut self) {
+        self.pictures = self.pictures.saturating_add(1);
+    }
+
+    /// `wait` waits for the next report for up to the given number of milliseconds. It returns whether
+    /// there was one.
+    fn finish(&mut self, wait: impl Fn(u32) -> bool) {
+        while 0 < self.pictures {
+            if !wait(if self.late { 0 } else { MAX_WAIT_MS }) {
+                self.late = true;
+                return;
+            }
+            self.pictures -= 1;
+        }
+        self.late = false;
+    }
+}
+
+/// Windows signals this once for every picture that it shows.
+struct Shown(HANDLE);
+
+impl Shown {
+    fn new(chain: &Com) -> Result<Self, String> {
+        let chain = chain.cast(&IDXGI_SWAP_CHAIN_2)?;
+        // SAFETY: the signature of `IDXGISwapChain2::SetMaximumFrameLatency`.
+        let result = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT =
+                mem::transmute(chain.function(31));
+            f(chain.0.as_ptr(), 1)
+        };
+        check("SetMaximumFrameLatency", result)?;
+        // SAFETY: the signature of `IDXGISwapChain2::GetFrameLatencyWaitableObject`.
+        let handle = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void) -> HANDLE =
+                mem::transmute(chain.function(33));
+            f(chain.0.as_ptr())
+        };
+        if handle.is_null() {
+            return Err("GetFrameLatencyWaitableObject returned nothing".to_owned());
+        }
+        Ok(Self(handle))
+    }
+
+    fn wait(&self, milliseconds: u32) -> bool {
+        // SAFETY: the handle is open as long as `self` exists.
+        unsafe { WaitForSingleObject(self.0, milliseconds) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        // SAFETY: the handle belongs to `self` and is not used again.
+        unsafe { CloseHandle(self.0) };
     }
 }
 
@@ -426,6 +521,7 @@ const FORMAT_B8G8R8A8: i32 = 87;
 
 const IDXGI_DEVICE: GUID = GUID::from_u128(0x54ec77fa_1377_44e6_8c32_88fd5f44c84c);
 const IDXGI_FACTORY_2: GUID = GUID::from_u128(0x50c83a1c_e072_4c48_87b0_3630fa36a6d0);
+const IDXGI_SWAP_CHAIN_2: GUID = GUID::from_u128(0xa8be2ac4_199f_4946_b331_79599fb98de7);
 const ID3D11_TEXTURE_2D: GUID = GUID::from_u128(0x6f15aaf2_d208_4e89_9ab4_489535d34f9c);
 
 /// `DXGI_SWAP_CHAIN_DESC1`
@@ -525,6 +621,44 @@ mod tests {
         drop(SwapChain::new(window, (300, 200)).expect("the old one is gone"));
         // SAFETY: created above, on this thread.
         unsafe { DestroyWindow(window) };
+    }
+
+    #[test]
+    fn a_buffer_is_free_only_after_every_picture_was_shown() {
+        use core::cell::Cell;
+
+        let reports = Cell::new(1);
+        let waited = Cell::new(0);
+        let wait = |milliseconds| {
+            let is_there = 0 < reports.get();
+            if is_there {
+                reports.set(reports.get() - 1);
+            } else {
+                waited.set(waited.get() + milliseconds);
+            }
+            is_there
+        };
+
+        let mut pending = Pending::new();
+        pending.finish(wait);
+        assert_eq!((pending.pictures, waited.get()), (0, 0), "ready at once");
+
+        // The display falls asleep. Only the first picture waits for it.
+        for _ in 0..3 {
+            pending.add();
+            pending.finish(wait);
+        }
+        assert_eq!((pending.pictures, waited.get()), (3, MAX_WAIT_MS));
+
+        // One late report is not enough: it belongs to an older picture.
+        reports.set(1);
+        pending.finish(wait);
+        assert_eq!((pending.pictures, pending.late), (2, true));
+
+        reports.set(2);
+        pending.finish(wait);
+        assert_eq!((pending.pictures, pending.late), (0, false));
+        assert_eq!(waited.get(), MAX_WAIT_MS);
     }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {

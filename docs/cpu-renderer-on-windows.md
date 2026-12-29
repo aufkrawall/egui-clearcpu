@@ -6,7 +6,7 @@ runs smoothly on Windows. How the renderer works is described in
 
 ## Nothing to do
 
-- **Tearing:** Every frame reaches the window in one step. Large windows use a swap chain of WARP, the
+- **Tearing:** Every frame reaches the window in one step, through a swap chain of WARP, the
   part of Windows that runs Direct3D on the CPU. No manifest and no setting is needed.
 - **Frame rate:** Repaints follow the refresh of the monitor that the window is on.
   `NativeOptions::vsync` has no effect.
@@ -100,8 +100,8 @@ on a Ryzen 7 5700X, so little is left for the UI code.
 
 ## What does not work
 
-- **GDI in egui's window:** After a window once was large, `BitBlt` and other GDI functions have no
-  effect on it. Show a picture as an egui texture instead, or in a window of its own.
+- **GDI in egui's window:** `BitBlt` and other GDI functions have no effect on it, because it has a swap
+  chain. Show a picture as an egui texture instead, or in a window of its own.
 - **`egui::PaintCallback`:** It needs a GPU renderer and is skipped.
 - **Transparent windows, and views below egui's surface:** The renderer always paints an opaque
   surface.
