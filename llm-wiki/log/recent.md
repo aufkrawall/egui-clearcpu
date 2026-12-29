@@ -1,6 +1,6 @@
 # Recent Log
 
-## 2026-12-29 - Swap chain for windows of every size, and waiting for its buffers
+## 2026-12-29 - Swap chain for windows of every size, and waiting for its buffers (0.38.1-clearcpu.14)
 
 - One `BitBlt` per frame also tears in small windows: 3 of 1,044 pictures at 1458x944 with one present per
   refresh, 10 of 1,151 with several. The limit of 1.5 million pixels rested on a measurement without

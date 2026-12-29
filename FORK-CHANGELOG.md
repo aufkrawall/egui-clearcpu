@@ -5,6 +5,8 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 
 ## Unreleased
 
+## 0.38.1-clearcpu.14 - 2026-12-29
+
 ### Added
 
 - **Guide for Windows apps:** [The CPU renderer in Windows apps](docs/cpu-renderer-on-windows.md)
