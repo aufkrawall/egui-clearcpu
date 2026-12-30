@@ -53,6 +53,7 @@ pub(crate) struct FrameKey {
     pub height: u32,
     pub pixels_per_point_bits: u32,
     pub clear_bgrx: u32,
+    pub format: crate::PixelFormat,
     pub text_mode: u8,
     pub subpixel: u8,
     /// The alpha correction for text ([`epaint::text::GlyphBlend`]). It is applied after the
@@ -80,7 +81,7 @@ impl FrameKey {
         width: u32,
         height: u32,
         ctx: &ShapeContext,
-        clear_bgrx: u32,
+        (clear_bgrx, format): (u32, crate::PixelFormat),
         text_mode: TextMode,
         subpixel: epaint::text::SubpixelMode,
         (blend, gray_at_blend): (epaint::text::GlyphBlend, bool),
@@ -90,6 +91,7 @@ impl FrameKey {
             height,
             pixels_per_point_bits: f32_bits(ctx.pixels_per_point),
             clear_bgrx,
+            format,
             text_mode: match text_mode {
                 TextMode::Blit => 0,
                 TextMode::Tessellate => 1,

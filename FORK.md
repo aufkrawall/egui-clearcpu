@@ -649,6 +649,12 @@ pictures as well (143 Hz, present shifted by 0 to 7 ms, or several presents per 
 The missing wait may also explain the 0.3 % that the first measurement showed for WARP. Not measured:
 several monitors, remote sessions, a display that is asleep, and other versions of Windows than 11.
 
+### 28. Preserve subpixel text on opaque parts of transparent windows
+
+- `egui_software::Target::with_format(PixelFormat::Argb)` enables premultiplied
+  source-over throughout the painter. The default XRGB target retains its zero high byte.
+  At each glyph pixel the destination alpha selects LCD or one corrected grayscale coverage.
+
 ## Rebase runbook
 
 ```

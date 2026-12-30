@@ -120,6 +120,7 @@ fn triangle_impl(
     texture: Option<&Texture>,
     curves: Option<&mut TextCurves>,
 ) {
+    let format = target.format;
     let target_clip = clip.intersect(target.bounds());
     if target_clip.is_empty() {
         return;
@@ -205,7 +206,7 @@ fn triangle_impl(
         }
         if color.a() == 255 {
             // Opaque uniform triangle: direct store, no blending or float barycentrics.
-            let packed = crate::target::pack_rgb(color.r(), color.g(), color.b());
+            let packed = format.pack(color);
             for y in bounds.min_y..bounds.max_y {
                 if let Some((xs, xe)) = row_span(row_w, step_x, bounds)
                     && let Some(row) = target.row_mut(y as u32)
@@ -227,7 +228,7 @@ fn triangle_impl(
                 && let Some(row) = target.row_mut(y as u32)
                 && let Some(span) = row.get_mut(xs..xe.min(row.len()))
             {
-                crate::span::blend_uniform_span(span, color);
+                crate::span::blend_span(span, color, format);
             }
             for k in 0..3 {
                 row_w[k] += step_y[k];
@@ -279,10 +280,10 @@ fn triangle_impl(
                         if let Some(dst) = row.get_mut(x) {
                             let coverage = [coverage; 3];
                             *dst = if let Some((color, opacity)) = uniform {
-                                color.blend_lcd(coverage, opacity, *dst)
+                                color.blend_on(format, coverage, opacity, *dst)
                             } else {
                                 let (rgb, opacity) = straight();
-                                direct.blend_lcd(rgb, coverage, opacity, *dst)
+                                direct.blend_on(format, rgb, coverage, opacity, *dst)
                             };
                         }
                     }
@@ -300,7 +301,7 @@ fn triangle_impl(
                                 src[i] = src[i] * t[i] as f32 * (1.0 / 255.0);
                             }
                             if src[0] > 0.0 || src[1] > 0.0 || src[2] > 0.0 || src[3] > 0.0 {
-                                *dst = blend_over(src, *dst);
+                                *dst = format.blend(src, *dst);
                             }
                         }
                     }
@@ -347,7 +348,7 @@ fn triangle_impl(
             if (src[0] > 0.0 || src[1] > 0.0 || src[2] > 0.0 || src[3] > 0.0)
                 && let Some(dst) = row.get_mut(x)
             {
-                *dst = blend_over(src, *dst);
+                *dst = format.blend(src, *dst);
             }
             for k in 0..3 {
                 w[k] += step_x[k];

@@ -325,7 +325,7 @@ fn blend_texel_white(texel: Color32, dst: &mut u32) {
 }
 
 #[inline(always)]
-fn blend_texel_tinted(texel: Color32, tint: [f32; 4], dst: &mut u32) {
+fn blend_texel_tinted(texel: Color32, tint: [f32; 4], dst: &mut u32, format: crate::PixelFormat) {
     let [tr, tg, tb, ta] = texel.to_array();
     if (ta | tr | tg | tb) == 0 {
         return;
@@ -338,7 +338,7 @@ fn blend_texel_tinted(texel: Color32, tint: [f32; 4], dst: &mut u32) {
         tint[3] * ta as f32 * inv_255,
     ];
     if src[0] > 0.0 || src[1] > 0.0 || src[2] > 0.0 || src[3] > 0.0 {
-        *dst = crate::raster::blend_over(src, *dst);
+        *dst = format.blend(src, *dst);
     }
 }
 
@@ -366,7 +366,8 @@ pub fn blit_textured_rect(
         return;
     }
 
-    let is_white = info.tint == Color32::WHITE;
+    let format = target.format;
+    let is_white = info.tint == Color32::WHITE && format == crate::PixelFormat::Xrgb;
     let tint_f = info.tint.to_array().map(f32::from);
 
     // Exact 1:1 texel-to-pixel alignment check:
@@ -411,7 +412,7 @@ pub fn blit_textured_rect(
                 }
             } else {
                 for (&texel, dst) in src_slice.iter().zip(dst_slice.iter_mut()) {
-                    blend_texel_tinted(texel, tint_f, dst);
+                    blend_texel_tinted(texel, tint_f, dst, format);
                 }
             }
         }
@@ -481,7 +482,7 @@ pub fn blit_textured_rect(
                 if is_white {
                     blend_texel_white(texel, dst);
                 } else {
-                    blend_texel_tinted(texel, tint_f, dst);
+                    blend_texel_tinted(texel, tint_f, dst, format);
                 }
             }
         }
@@ -506,7 +507,7 @@ pub fn blit_textured_rect(
                 if is_white {
                     blend_texel_white(texel, dst);
                 } else {
-                    blend_texel_tinted(texel, tint_f, dst);
+                    blend_texel_tinted(texel, tint_f, dst, format);
                 }
             }
         }
@@ -889,6 +890,30 @@ pub(crate) fn blend_uniform_span(span: &mut [u32], color: Color32) {
     }
 }
 
+pub(crate) fn blend_span(span: &mut [u32], color: Color32, format: crate::PixelFormat) {
+    if format == crate::PixelFormat::Xrgb {
+        blend_uniform_span(span, color);
+    } else if color.a() == 255 {
+        span.fill(format.pack(color));
+    } else if color.r() <= color.a() && color.g() <= color.a() && color.b() <= color.a() {
+        // The same paired lanes as XRGB, with alpha beside green.
+        let src = format.pack(color);
+        let inv = 255 - u32::from(color.a());
+        let scale = |pair: u32| {
+            let t = (pair & 0x00ff_00ff) * inv + 0x0080_0080;
+            ((t + ((t >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff
+        };
+        for dst in span {
+            *dst = src + (scale(*dst) | (scale(*dst >> 8) << 8));
+        }
+    } else {
+        let src = color.to_array().map(f32::from);
+        for dst in span {
+            *dst = format.blend(src, *dst);
+        }
+    }
+}
+
 /// Fill `rect` with a premultiplied colour, clipped.
 pub fn fill(target: &mut Target<'_>, clip: PixelRect, rect: PixelRect, color: Color32) {
     let bounds = clip.intersect(target.bounds()).intersect(rect);
@@ -900,10 +925,11 @@ pub fn fill(target: &mut Target<'_>, clip: PixelRect, rect: PixelRect, color: Co
         return;
     }
     if a == 255 {
-        target.fill_rect(bounds, pack_rgb(r, g, b));
+        target.fill_rect(bounds, target.format.pack(color));
         return;
     }
 
+    let format = target.format;
     for y in bounds.min_y..bounds.max_y {
         let Some(row) = target.row_mut(y as u32) else {
             continue;
@@ -911,7 +937,7 @@ pub fn fill(target: &mut Target<'_>, clip: PixelRect, rect: PixelRect, color: Co
         let Some(span) = row.get_mut(bounds.min_x as usize..bounds.max_x as usize) else {
             continue;
         };
-        blend_uniform_span(span, color);
+        blend_span(span, color, format);
     }
 }
 
@@ -1030,6 +1056,18 @@ mod tests {
                 fast_rect(&plain(r, Color32::WHITE), 1.0, &opts).is_none(),
                 "{r:?}"
             );
+        }
+    }
+
+    #[test]
+    fn argb_span_keeps_alpha_for_every_source_opacity() {
+        let format = crate::PixelFormat::Argb;
+        for a in 0..=255 {
+            let color = Color32::from_rgba_premultiplied(a / 2, a, 0, a);
+            let mut pixels = [0, 0x2010_0820, 0x80_40_80_00, 0xffff_ffff];
+            let expected = pixels.map(|dst| format.blend(color.to_array().map(f32::from), dst));
+            super::blend_span(&mut pixels, color, format);
+            assert_eq!(pixels, expected);
         }
     }
 

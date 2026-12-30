@@ -4,18 +4,44 @@ use core::ops::Range;
 
 use emath::Rect;
 
-/// A borrowed 32-bit-per-pixel render target in `softbuffer`'s layout.
+/// How the fourth byte of a software surface is interpreted.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// Opaque softbuffer pixels; the high byte is zero.
+    #[default]
+    Xrgb,
+    /// Premultiplied ARGB for compositing window systems.
+    Argb,
+}
+
+impl PixelFormat {
+    pub(crate) fn pack(self, color: ecolor::Color32) -> u32 {
+        let alpha = if self == Self::Argb { color.a() } else { 0 };
+        (u32::from(alpha) << 24) | pack_rgb(color.r(), color.g(), color.b())
+    }
+
+    pub(crate) fn blend(self, src: [f32; 4], dst: u32) -> u32 {
+        let rgb = crate::raster::blend_over(src, dst);
+        if self == Self::Argb {
+            let a = src[3] + (dst >> 24) as f32 * (1.0 - src[3] / 255.0);
+            rgb | (crate::math::round_to_u8(a) << 24)
+        } else {
+            rgb
+        }
+    }
+}
+
+/// A borrowed 32-bit-per-pixel render target.
 ///
-/// One `u32` per pixel, `0x00RRGGBB` — the high byte is unused and written as 0. This is
-/// what `softbuffer` hands back on every platform, and it is the layout of the
-/// `CreateDIBSection` bitmap on Win32, so the renderer writes straight into the memory
-/// GDI will blit. Channels are extracted with shifts rather than by transmuting to bytes,
-/// which keeps the code endian-independent.
+/// One `u32` per pixel. The default is opaque `0x00RRGGBB` for softbuffer and GDI.
+/// For compositing, use [`Self::with_format`] with [`PixelFormat::Argb`] to read and
+/// write premultiplied `0xAARRGGBB`. Clear a fresh buffer before painting into it.
 ///
 /// Rows are `stride` pixels apart, which is not necessarily `width`: a platform may pad
 /// scanlines for alignment.
 pub struct Target<'a> {
     pixels: &'a mut [u32],
+    pub(crate) format: PixelFormat,
     width: u32,
     height: u32,
     stride: u32,
@@ -56,7 +82,14 @@ impl<'a> Target<'a> {
             height,
             stride,
             rows: 0..height,
+            format: PixelFormat::Xrgb,
         })
+    }
+
+    /// Interpret this buffer in the specified pixel format on every read and write.
+    pub fn with_format(mut self, format: PixelFormat) -> Self {
+        self.format = format;
+        self
     }
 
     /// Splits the target into horizontal bands that can be painted at the same time.
@@ -84,6 +117,7 @@ impl<'a> Target<'a> {
                 height,
                 stride,
                 rows: start..end,
+                format: self.format,
             });
             start = end;
         }
@@ -140,7 +174,7 @@ impl<'a> Target<'a> {
         self.pixels.get(start..start + self.width as usize)
     }
 
-    /// Fill an already-clipped rectangle with an opaque colour.
+    /// Fill an already-clipped rectangle with a pixel packed in this target's format.
     pub fn fill_rect(&mut self, rect: PixelRect, bgrx: u32) {
         let min_y = (rect.min_y.max(0) as u32).max(self.rows.start);
         let max_y = (rect.max_y.max(0) as u32).min(self.rows.end);
@@ -169,18 +203,26 @@ impl<'a> Target<'a> {
         }
     }
 
-    /// Copy the target out as an `epaint::ColorImage`, opaque.
+    /// Copy the target out as an `epaint::ColorImage`, preserving its alpha.
     ///
     /// Used by the golden-image parity tests and by screenshot capture.
     pub fn to_color_image(&self) -> epaint::ColorImage {
         let mut pixels = Vec::with_capacity((self.width as usize) * (self.height as usize));
         for y in 0..self.height {
             let Some(row) = self.row(y) else { continue };
-            pixels.extend(
-                row.iter().map(|&px| {
-                    ecolor::Color32::from_rgb((px >> 16) as u8, (px >> 8) as u8, px as u8)
-                }),
-            );
+            pixels.extend(row.iter().map(|&px| {
+                let a = if self.format == PixelFormat::Argb {
+                    (px >> 24) as u8
+                } else {
+                    255
+                };
+                ecolor::Color32::from_rgba_premultiplied(
+                    (px >> 16) as u8,
+                    (px >> 8) as u8,
+                    px as u8,
+                    a,
+                )
+            }));
         }
         epaint::ColorImage::new([self.width as usize, self.height as usize], pixels)
     }

@@ -57,7 +57,7 @@ mod text;
 mod texture;
 
 pub use damage::{DamageStats, MAX_BUFFER_AGE, TILE_SIZE};
-pub use target::{PixelRect, Target, clip_rect_to_pixels, pack_rgb};
+pub use target::{PixelFormat, PixelRect, Target, clip_rect_to_pixels, pack_rgb};
 pub use texture::{Texture, TextureStore};
 
 use ecolor::Color32;
@@ -285,10 +285,10 @@ impl Painter {
         self.missing_texture_draws
     }
 
-    /// Fill the whole target with an opaque colour.
+    /// Fill the whole target with the given premultiplied colour.
     pub fn clear(target: &mut Target<'_>, color: Color32) {
         let bounds = target.bounds();
-        target.fill_rect(bounds, pack_rgb(color.r(), color.g(), color.b()));
+        target.fill_rect(bounds, target.format.pack(color));
     }
 
     /// Paint tessellated primitives.
@@ -373,12 +373,12 @@ impl Painter {
         flat_shapes.clear();
         flatten_clipped_shapes(shapes, &mut flat_shapes);
         let bounds = target.bounds();
-        let clear_bgrx = pack_rgb(clear.r(), clear.g(), clear.b());
+        let clear_bgrx = target.format.pack(clear);
         let key = damage::FrameKey::new(
             target.width(),
             target.height(),
             ctx,
-            clear_bgrx,
+            (clear_bgrx, target.format),
             self.text_mode,
             self.subpixel,
             self.curves.key(),
@@ -453,8 +453,7 @@ impl Brush<'_> {
                     // thing `egui_glow` does when its callback feature is off.
                 }
                 Primitive::Clear(rect) => {
-                    // Transparent black, as on the GPU. The target has no alpha channel, so
-                    // what remains is black.
+                    // Transparent black on an ARGB target, black on XRGB.
                     let rect = clip_rect.intersect(*rect);
                     let clip = clip_rect_to_pixels(rect, pixels_per_point, bounds);
                     if !clip.is_empty() {

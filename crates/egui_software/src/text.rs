@@ -270,6 +270,37 @@ fn blit_rect(
     let y_end = y_end_i64 as i32;
     let src_y0 = (v0_i64 + (y_start_i64 - y0_i64)) as usize;
 
+    if target.format == crate::PixelFormat::Argb {
+        for (row_idx, y) in (y_start..y_end).enumerate() {
+            let start = (src_y0 + row_idx) * atlas.width + src_x;
+            let Some(row) = target.row_mut(y as u32) else {
+                continue;
+            };
+            for (&texel, dst) in atlas.pixels[start..start + count]
+                .iter()
+                .zip(&mut row[dst_x0..dst_x1])
+            {
+                let [r, g, b, a] = texel.to_array();
+                if a == 0 && (r | g | b) == 0 {
+                    continue;
+                }
+                if !subpixel.is_off() && a == 0 {
+                    let coverage = if subpixel.swaps_rb() {
+                        [b, g, r]
+                    } else {
+                        [r, g, b]
+                    };
+                    *dst = curves.blend_on(crate::PixelFormat::Argb, coverage, ca, *dst);
+                } else {
+                    let texel = curves.correct_gray(texel).to_array();
+                    let src =
+                        core::array::from_fn(|i| f32::from(texel[i]) * f32::from(c_arr[i]) / 255.0);
+                    *dst = crate::PixelFormat::Argb.blend(src, *dst);
+                }
+            }
+        }
+        return;
+    }
     if !subpixel.is_off() {
         let swaps_rb = subpixel.swaps_rb();
         if ca == 255 {
@@ -511,6 +542,48 @@ mod tests {
             min_y: 0,
             max_x: w as i32,
             max_y: h as i32,
+        }
+    }
+
+    #[test]
+    fn one_glyph_crosses_a_transparent_edge() {
+        let mut atlas = ramp_atlas();
+        atlas
+            .pixels
+            .fill(Color32::from_rgba_premultiplied(240, 100, 10, 0));
+        let q = quad(0.0, 0.0, 4.0, 4.0, 0.0, 0.0, Color32::from_white_alpha(180));
+        for mode in [SubpixelMode::Rgb, SubpixelMode::Bgr] {
+            let mut opaque = [0; 16];
+            let mut rgba = [0; 16];
+            rgba[1] = 0xff00_0000;
+            rgba[2] = 0x8000_0000;
+            assert!(blit_quad(
+                &mut Target::new(&mut opaque, 4, 4).unwrap(),
+                full_clip(4, 4),
+                &q,
+                &atlas,
+                lcd(mode)
+            ));
+            let mut target = Target::new(&mut rgba, 4, 4)
+                .unwrap()
+                .with_format(crate::PixelFormat::Argb);
+            assert!(blit_quad(
+                &mut target,
+                full_clip(4, 4),
+                &q,
+                &atlas,
+                lcd(mode)
+            ));
+            assert_eq!(rgba[1], 0xff00_0000 | opaque[1]);
+            assert_ne!(rgba[1] as u8, (rgba[1] >> 16) as u8);
+            let [b, g, r, a] = rgba[0].to_le_bytes();
+            assert!(a > 0 && a < 180);
+            assert_eq!([r, g, b], [a; 3]);
+            assert_eq!(rgba[2] & 0x00ff_ffff, rgba[0] & 0x00ff_ffff);
+            assert_eq!(
+                rgba[2] >> 24,
+                u32::from(a) + div_255(128 * (255 - u32::from(a)))
+            );
         }
     }
 

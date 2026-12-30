@@ -22,8 +22,9 @@ pub(crate) struct ColorCurves {
     achromatic: bool,
     /// Alpha for LCD coverage, per channel.
     lcd: [[u8; 256]; 3],
-    /// Alpha for grayscale coverage, or `None` if the atlas already holds final alpha.
-    gray: Option<[u8; 256]>,
+    /// LCD atlas entries hold raw coverage even when ordinary glyphs are pre-corrected.
+    gray: [u8; 256],
+    gray_at_blend: bool,
 }
 
 impl ColorCurves {
@@ -48,7 +49,8 @@ impl ColorCurves {
             rgb,
             achromatic,
             lcd,
-            gray: gray_at_blend.then_some(gray),
+            gray,
+            gray_at_blend,
         }
     }
 
@@ -64,7 +66,7 @@ impl ColorCurves {
 
     #[inline(always)]
     pub fn gray_table(&self) -> Option<&[u8; 256]> {
-        self.gray.as_ref()
+        self.gray_at_blend.then_some(&self.gray)
     }
 
     /// Blend LCD coverage of this text colour, with the text's `opacity`, over an `XRGB` pixel.
@@ -85,6 +87,23 @@ impl ColorCurves {
             ]
         };
         mix(self.rgb, alpha, opacity, dst)
+    }
+
+    pub fn blend_on(
+        &self,
+        format: crate::PixelFormat,
+        coverage: [u8; 3],
+        opacity: u8,
+        dst: u32,
+    ) -> u32 {
+        if format == crate::PixelFormat::Xrgb {
+            self.blend_lcd(coverage, opacity, dst)
+        } else if dst >> 24 == 255 {
+            self.blend_lcd(coverage, opacity, dst) | 0xff00_0000
+        } else {
+            let mean = (coverage.map(u32::from).iter().sum::<u32>() + 1) / 3;
+            blend_gray(self.rgb, self.gray[mean as usize], opacity, dst)
+        }
     }
 
     /// Fast opaque (`opacity == 255`) LCD blend without the per-pixel opacity branch.
@@ -117,7 +136,7 @@ impl ColorCurves {
     #[inline(always)]
     pub fn correct_gray(&self, texel: Color32) -> Color32 {
         let [r, g, b, a] = texel.to_array();
-        match &self.gray {
+        match self.gray_table() {
             Some(table) if r == a && g == a && b == a => {
                 let a = table[usize::from(a)];
                 Color32::from_rgba_premultiplied(a, a, a, a)
@@ -142,6 +161,27 @@ impl DirectCurves {
         mix(rgb, alpha.map(to_u8), opacity, dst)
     }
 
+    pub fn blend_on(
+        self,
+        format: crate::PixelFormat,
+        rgb: [u8; 3],
+        coverage: [u8; 3],
+        opacity: u8,
+        dst: u32,
+    ) -> u32 {
+        if format == crate::PixelFormat::Xrgb {
+            self.blend_lcd(rgb, coverage, opacity, dst)
+        } else if dst >> 24 == 255 {
+            self.blend_lcd(rgb, coverage, opacity, dst) | 0xff00_0000
+        } else {
+            let mean = f32::from(coverage[0]) / 255.0; // triangle_text supplies mean coverage
+            let alpha = self
+                .blend
+                .grayscale_alpha(mean, rgb.map(|c| f32::from(c) / 255.0));
+            blend_gray(rgb, to_u8(alpha), opacity, dst)
+        }
+    }
+
     /// Like [`ColorCurves::correct_gray`].
     pub fn correct_gray(self, rgb: [u8; 3], texel: Color32) -> Color32 {
         let [r, g, b, a] = texel.to_array();
@@ -152,6 +192,12 @@ impl DirectCurves {
         let a = to_u8(self.blend.grayscale_alpha(f32::from(a) / 255.0, text));
         Color32::from_rgba_premultiplied(a, a, a, a)
     }
+}
+
+fn blend_gray(rgb: [u8; 3], coverage: u8, opacity: u8, dst: u32) -> u32 {
+    let a = div_255(u32::from(coverage) * u32::from(opacity));
+    let out_a = a + div_255((dst >> 24) * (255 - a));
+    (out_a << 24) | mix(rgb, [coverage; 3], opacity, dst)
 }
 
 /// `rgb` over an `XRGB` pixel with one alpha per channel.
