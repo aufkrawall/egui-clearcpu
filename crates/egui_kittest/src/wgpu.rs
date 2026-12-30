@@ -240,6 +240,14 @@ impl crate::TestRenderer for WgpuTestRenderer {
                 texture_binding_view_dimension: None,
             });
 
+        // CLEARCPU: this readback target keeps alpha, just like a compositor surface.
+        let mask = renderer.prepare_transparent(
+            &self.render_state.device,
+            &mut encoder,
+            &tessellated,
+            &screen,
+            0.0,
+        );
         let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         {
@@ -259,7 +267,11 @@ impl crate::TestRenderer for WgpuTestRenderer {
                 })
                 .forget_lifetime();
 
-            renderer.render(&mut pass, &tessellated, &screen);
+            if let Some(mask) = mask {
+                renderer.render_transparent(&mut pass, &tessellated, &screen, &mask);
+            } else {
+                renderer.render(&mut pass, &tessellated, &screen);
+            }
         }
 
         self.render_state

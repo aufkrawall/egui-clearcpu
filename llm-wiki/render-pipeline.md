@@ -11,7 +11,7 @@ Primary sources: `crates/egui_software/`, `crates/egui-wgpu/src/{renderer.rs,egu
 app                      decides sub-pixel mode, filter, gamma, contrast
   |  style.visuals.text_options
 epaint                   3x horizontal rasterization -> per-channel coverage in the atlas
-egui-wgpu                optional dual-source pipeline for the font atlas
+egui-wgpu                dual-source or separate channel draws for the font atlas
 egui_software::Painter   shapes -> pixels
   |-- text               glyph blit with per-channel blending
   |-- aligned rect       span fill
@@ -111,6 +111,16 @@ is replayed from `Context::fonts` instead of being copied.
 error is visible: round strokes get lighter outside and heavier inside. So the outline is flattened
 to 0.01 px first. This is done for sub-pixel text and with `AtBlend` only, so upstream's grayscale
 output stays unchanged.
+
+## Composited windows
+
+With an ARGB target, keep the destination alpha through every CPU fast path and partial
+repaint. LCD coverage is safe on alpha 255. At lower alpha, average raw coverage and
+apply the grayscale curve before text opacity. The wgpu equivalent records a mask after
+`update_buffers` and before the color pass. A zero sample proves opaque coverage.
+An opaque draw later in the frame also qualifies because it replaces all earlier color.
+The R8 resolve requires every MSAA sample to qualify. Keep the mask and color pass
+scissors, texture filtering, clear rectangles and buffer slice order in sync.
 
 ## From coverage to alpha
 

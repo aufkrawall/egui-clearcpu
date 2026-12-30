@@ -16,9 +16,8 @@ developed, is its first user, so many reasons below come from it.
 It started for two rendering features that are not reachable from stock egui:
 
 1. **Sub-pixel (ClearType-like) text.** Per-channel glyph coverage needs per-channel alpha
-   blending. On a CPU it is a per-channel multiply. `egui-wgpu` now has a second
-   dual-source font-atlas pipeline for D3D12/Vulkan devices that actually enabled the
-   feature; Glow and unsupported WGPU devices remain grayscale.
+   blending. On a CPU it is a per-channel multiply. `egui-wgpu` uses dual-source
+   blending when enabled. On Windows and Linux it can also draw each channel separately.
 2. **A native CPU renderer.** eframe offers only glow and wgpu. Without a GPU that leaves a
    software *driver* such as WARP, which took ~14 cores for 2.9 fps in TaskMan.
 
@@ -654,6 +653,11 @@ several monitors, remote sessions, a display that is asleep, and other versions 
 - `egui_software::Target::with_format(PixelFormat::Argb)` enables premultiplied
   source-over throughout the painter. The default XRGB target retains its zero high byte.
   At each glyph pixel the destination alpha selects LCD or one corrected grayscale coverage.
+- `egui-wgpu` uses an R8 pass over the clipped meshes to prove which pixels are opaque.
+  Clears erase that proof. A custom callback invalidates it for the whole viewport.
+  `egui_kittest` exercises both sides of the boundary on UNORM and sRGB targets.
+  The dual-source and three-channel pipelines share `egui_lcd.wgsl`. The latter
+  replays atlas meshes with one write mask per color and writes alpha once.
 
 ## Rebase runbook
 
@@ -692,7 +696,7 @@ Things that are safe today but would silently break the sub-pixel path:
   coverage is `(0,0,0,0)`; premultiplied color/emoji glyphs must retain non-zero alpha or
   gain a separate per-texel coverage/color mask. Do not infer color glyphs from RGB alone.
 - **WGPU pipeline selection.** The LCD pipeline must remain restricted to
-  `TextureId::default()` with non-`WHITE_UV` geometry, a non-empty dual-source capability,
+  `TextureId::default()` with non-`WHITE_UV` geometry, a working per-channel pipeline,
   the active sub-pixel mode and an atlas state that actually contains LCD tags. Relaxing
   any one of those conditions reinterprets solid UI geometry, ordinary textures or
   grayscale/color glyphs as coverage.

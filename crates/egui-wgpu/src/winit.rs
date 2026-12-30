@@ -14,8 +14,9 @@ cfg_select! {
         use topmost_visual::TopmostVisual;
     }
     _ => {
-        /// Only exists on Windows, with the `windows-present-above-child-windows` feature.
-        type TopmostVisual = core::convert::Infallible;
+        // CLEARCPU: feature-minimal DX12 builds use wgpu's own composition visual.
+        // Keep the placeholder inhabited so shared surface creation compiles cleanly.
+        struct TopmostVisual;
     }
 }
 
@@ -248,6 +249,13 @@ impl Painter {
         for surface in self.surfaces.values_mut() {
             surface.needs_reconfigure = true;
         }
+    }
+
+    /// CLEARCPU: whether this viewport actually presents premultiplied alpha.
+    pub fn has_premultiplied_surface(&self, viewport: ViewportId) -> bool {
+        self.surfaces
+            .get(&viewport)
+            .is_some_and(|s| s.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied)
     }
 
     /// Makes the surface of `viewport_id` keep its alpha, or makes it opaque again.
@@ -1283,7 +1291,7 @@ impl Painter {
 
         let mut capture_buffer = None;
         {
-            let renderer = render_state.renderer.read();
+            let mut renderer = render_state.renderer.write();
 
             let target_texture = if capture {
                 // The frame we would have presented decides the capture, when there is one.
@@ -1329,6 +1337,20 @@ impl Painter {
                     (texture_view, Some(&target_view))
                 });
 
+            // CLEARCPU: opaque surfaces can use LCD everywhere, even after a clear.
+            let mask = if surface_state.transparent
+                && surface_state.alpha_mode != wgpu::CompositeAlphaMode::Opaque
+            {
+                renderer.prepare_transparent(
+                    &render_state.device,
+                    &mut encoder,
+                    clipped_primitives,
+                    &screen_descriptor,
+                    clear_color[3],
+                )
+            } else {
+                None
+            };
             let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("egui_render"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1380,11 +1402,20 @@ impl Painter {
             // Forgetting the pass' lifetime means that we are no longer compile-time protected from
             // runtime errors caused by accessing the parent encoder before the render pass is dropped.
             // Since we don't pass it on to the renderer, we should be perfectly safe against this mistake here!
-            renderer.render(
-                &mut render_pass.forget_lifetime(),
-                clipped_primitives,
-                &screen_descriptor,
-            );
+            if let Some(mask) = mask {
+                renderer.render_transparent(
+                    &mut render_pass.forget_lifetime(),
+                    clipped_primitives,
+                    &screen_descriptor,
+                    &mask,
+                );
+            } else {
+                renderer.render(
+                    &mut render_pass.forget_lifetime(),
+                    clipped_primitives,
+                    &screen_descriptor,
+                );
+            }
 
             if capture && let Some(capture_state) = &mut self.screen_capture_state {
                 capture_buffer = Some(capture_state.copy_textures(

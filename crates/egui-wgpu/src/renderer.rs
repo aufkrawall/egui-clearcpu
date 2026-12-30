@@ -1,4 +1,5 @@
 mod lcd_text;
+mod opacity; // CLEARCPU: per-pixel LCD eligibility on compositor surfaces.
 mod side_by_side;
 
 use core::{num::NonZeroU64, ops::Range};
@@ -261,9 +262,8 @@ impl Default for RendererOptions {
 struct Pipelines {
     main: wgpu::RenderPipeline,
 
-    /// Draws the managed font atlas with per-channel dual-source blending, when the
-    /// device, atlas contents and active text mode all allow it.
-    lcd: Option<wgpu::RenderPipeline>,
+    /// One dual-source pipeline or three single-channel pipelines. Empty on failure.
+    lcd: Vec<wgpu::RenderPipeline>,
 }
 
 /// Renderer for a egui based GUI.
@@ -276,6 +276,7 @@ pub struct Renderer {
     /// transparent black). Compiled lazily in [`Self::update_buffers`] only when a frame
     /// actually emits [`Primitive::Clear`], saving a shader/pipeline compile at startup.
     clear_pipeline: Option<wgpu::RenderPipeline>,
+    opacity: opacity::Opacity,
     output_color_format: wgpu::TextureFormat,
     uniform_bind_group_layout: wgpu::BindGroupLayout,
 
@@ -343,14 +344,17 @@ impl Renderer {
     /// that one will exist: the backend may still refuse it when it compiles the pipelines.
     /// Then [`Self::has_subpixel_pipeline`] is the authoritative answer.
     pub fn supports_subpixel_text(device: &wgpu::Device) -> bool {
-        subpixel_text_supported(device.features(), lcd_shader_validation().is_ok())
+        device.limits().max_bind_groups >= 3
+            && (subpixel_text_supported(device.features(), lcd_shader_validation().is_ok())
+                || (cfg!(any(windows, target_os = "linux"))
+                    && lcd_text::channel_shader_validation().is_ok()))
     }
 
     /// Whether this renderer has an LCD pipeline. Always false before the pipelines are compiled.
     pub fn has_subpixel_pipeline(&self) -> bool {
         self.pipelines
             .as_ref()
-            .is_some_and(|pipelines| pipelines.lcd.is_some())
+            .is_some_and(|pipelines| !pipelines.lcd.is_empty())
     }
 
     /// Follow the options the font atlas was rasterized with, from the next frame on.
@@ -506,6 +510,7 @@ impl Renderer {
         Self {
             pipelines: None,
             clear_pipeline: None,
+            opacity: opacity::Opacity::new(device),
             output_color_format,
             uniform_bind_group_layout,
             font_atlas_has_subpixel: false,
@@ -577,13 +582,16 @@ impl Renderer {
         )];
 
         let create_pipeline = |label: &str,
+                               layout: &wgpu::PipelineLayout,
                                module: &wgpu::ShaderModule,
                                fragment_entry_point: &str,
+                               write_mask: wgpu::ColorWrites,
+                               constants: &[(&str, f64)],
                                blend: wgpu::BlendState| {
             profiling::scope!("create_render_pipeline");
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&pipeline_layout),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
                     entry_point: Some("vs_main"),
                     module,
@@ -619,10 +627,10 @@ impl Renderer {
                     targets: &[Some(wgpu::ColorTargetState {
                         format: output_color_format,
                         blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask,
                     })],
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &constants,
+                        constants,
                         ..Default::default()
                     },
                 }),
@@ -655,12 +663,15 @@ impl Renderer {
             };
             create_pipeline(
                 "egui_pipeline",
+                &pipeline_layout,
                 &module,
                 if linear_framebuffer {
                     "fs_main_linear_framebuffer"
                 } else {
                     "fs_main_gamma_framebuffer"
                 },
+                wgpu::ColorWrites::ALL,
+                &constants,
                 wgpu::BlendState {
                     color: wgpu::BlendComponent {
                         src_factor: wgpu::BlendFactor::One,
@@ -672,8 +683,8 @@ impl Renderer {
             )
         };
 
-        // The font atlas can use a source color plus a per-channel coverage source. Both
-        // sources share location 0; WGSL marks the second output with `@blend_src(1)`.
+        // CLEARCPU: dual-source blending draws each mesh once. Without it, preserve
+        // draw order independently per channel by replaying only LCD atlas meshes.
         // `supports_subpixel_text` already validated the complete shader on the CPU, so only
         // the backend's own compilation is left, kept in a bounded error scope. Any failure
         // drops only the LCD pipeline.
@@ -684,33 +695,71 @@ impl Renderer {
                 if let Err(error) = lcd_shader_validation() {
                     log::warn!("LCD shader validation failed; using grayscale pipeline: {error}");
                 }
-                return None;
+                return Vec::new();
             }
-            let source = lcd_shader_source();
+            let dual = subpixel_text_supported(device.features(), lcd_shader_validation().is_ok());
+            let source = if dual {
+                Cow::Owned(lcd_shader_source())
+            } else {
+                Cow::Borrowed(lcd_text::channel_shader())
+            };
             let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
             let out_of_memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("egui_lcd"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
+                source: wgpu::ShaderSource::Wgsl(source),
             });
-            let pipeline = create_pipeline(
-                "egui_lcd_pipeline",
-                &module,
-                if linear_framebuffer {
+            let lcd_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("LCD with destination opacity"),
+                bind_group_layouts: &[
+                    Some(&self.uniform_bind_group_layout),
+                    Some(&self.texture_bind_group_layout),
+                    Some(&self.opacity.layout),
+                ],
+                immediate_size: 0,
+            });
+            let channels = [
+                constants[0],
+                ("linear_target", f64::from(u8::from(linear_framebuffer))),
+            ];
+            let make = |entry, mask| {
+                create_pipeline(
+                    "egui_lcd_pipeline",
+                    &lcd_layout,
+                    &module,
+                    entry,
+                    mask,
+                    if dual { &constants } else { &channels },
+                    wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: if dual {
+                                wgpu::BlendFactor::OneMinusSrc1
+                            } else {
+                                wgpu::BlendFactor::OneMinusSrcAlpha
+                            },
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: alpha_blend,
+                    },
+                )
+            };
+            let pipelines = if dual {
+                let entry = if linear_framebuffer {
                     "fs_lcd_linear_framebuffer"
                 } else {
                     "fs_lcd_gamma_framebuffer"
-                },
-                wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::OneMinusSrc1,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: alpha_blend,
-                },
-            );
+                };
+                vec![make(entry, wgpu::ColorWrites::ALL)]
+            } else {
+                use wgpu::ColorWrites as Channels;
+                vec![
+                    make("fs_red", Channels::RED),
+                    make("fs_green", Channels::GREEN | Channels::ALPHA),
+                    make("fs_blue", Channels::BLUE),
+                ]
+            };
             let mut failed = false;
             for (kind, scope) in [
                 (
@@ -738,7 +787,7 @@ impl Renderer {
                     }
                 }
             }
-            if failed { None } else { Some(pipeline) }
+            if failed { Vec::new() } else { pipelines }
         };
 
         // CLEARCPU (#16): the error scopes above are per thread, so this one is not affected.
@@ -813,6 +862,8 @@ impl Renderer {
     }
 
     /// Executes the egui renderer onto an existing wgpu renderpass.
+    /// For transparent LCD output, call [`Self::prepare_transparent`] and use
+    /// [`Self::render_transparent`] when it returns a mask.
     ///
     /// Note that the lifetime of `render_pass` is `'static` which requires a call to [`wgpu::RenderPass::forget_lifetime`].
     /// This allows users to pass resources that live outside of the callback resources to the render pass.
@@ -827,6 +878,21 @@ impl Renderer {
         render_pass: &mut wgpu::RenderPass<'static>,
         paint_jobs: &[epaint::ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
+    ) {
+        self.render_with_opacity(
+            render_pass,
+            paint_jobs,
+            screen_descriptor,
+            &self.opacity.opaque.group,
+        );
+    }
+
+    fn render_with_opacity(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        paint_jobs: &[epaint::ClippedPrimitive],
+        screen_descriptor: &ScreenDescriptor,
+        opacity: &wgpu::BindGroup,
     ) {
         profiling::function_scope!();
 
@@ -898,7 +964,7 @@ impl Renderer {
                         .expect("You must call .update_buffers() before .render()");
 
                     if let Some(Texture { bind_group, .. }) = self.textures.get(&mesh.texture_id) {
-                        let lcd_pipeline = pipelines.lcd.as_ref().filter(|_| {
+                        let lcd_pipeline = pipelines.lcd.first().filter(|_| {
                             if mesh.texture_id != epaint::TextureId::default()
                                 || !self.font_atlas_has_subpixel
                                 || self.subpixel_mode.is_off()
@@ -920,6 +986,9 @@ impl Renderer {
                         if lcd_pipeline.is_some() != lcd_pipeline_set {
                             render_pass.set_pipeline(lcd_pipeline.unwrap_or(&pipelines.main));
                             lcd_pipeline_set = lcd_pipeline.is_some();
+                            if lcd_pipeline_set {
+                                render_pass.set_bind_group(2, opacity, &[]);
+                            }
                         }
                         let font_atlas = mesh.texture_id == epaint::TextureId::default();
                         if font_atlas != font_uniforms_set {
@@ -948,6 +1017,15 @@ impl Renderer {
                             ),
                         );
                         render_pass.draw_indexed(0..mesh.indices.len() as u32, 0, 0..1);
+                        if let Some(first) = lcd_pipeline
+                            && pipelines.lcd.len() > 1
+                        {
+                            for channel in &pipelines.lcd[1..] {
+                                render_pass.set_pipeline(channel);
+                                render_pass.draw_indexed(0..mesh.indices.len() as u32, 0, 0..1);
+                            }
+                            render_pass.set_pipeline(first);
+                        }
                     } else {
                         log::warn!("Missing texture: {:?}", mesh.texture_id);
                     }
@@ -1061,7 +1139,7 @@ impl Renderer {
                 self.lcd_atlas_degraded_warned = true;
                 log::warn!(
                     "The font atlas is rasterized for per-channel coverage but this renderer has \
-                     no dual-source pipeline; uploading it as grayscale coverage so text stays \
+                     no LCD pipeline; uploading it as grayscale coverage so text stays \
                      readable instead of invisible or additive (see the pipeline error above)"
                 );
             }
@@ -1409,7 +1487,7 @@ impl Renderer {
             text_grayscale_contrast: if self.gray_text_at_blend {
                 self.text_blend.grayscale_contrast()
             } else {
-                -1.0
+                -1.0 - self.text_blend.grayscale_contrast()
             },
             font_atlas: 0,
             text_gamma_ratios: self.text_blend.gamma_ratios(),

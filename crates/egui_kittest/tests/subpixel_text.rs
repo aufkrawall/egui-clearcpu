@@ -155,6 +155,86 @@ fn render(config: RenderConfig) -> image::RgbaImage {
     harness.render().expect("headless wgpu render")
 }
 
+#[test]
+#[ignore = "manual hardware GPU test; set CLEARCPU_RUN_GPU_TESTS=1"]
+fn translucent_and_opaque_pixels_in_one_glyph_run() {
+    require_hardware("translucent_and_opaque_pixels_in_one_glyph_run");
+    for backend in available_dual_source_backends() {
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            let mut reference = None;
+            for dual in [true, false] {
+                let mut setup = setup_for_dual_source_backend(backend);
+                if !dual && let WgpuSetup::CreateNew(config) = &mut setup {
+                    let descriptor = Arc::clone(&config.device_descriptor);
+                    config.device_descriptor = Arc::new(move |adapter| {
+                        let mut desc = descriptor(adapter);
+                        desc.required_features
+                            .remove(wgpu::Features::DUAL_SOURCE_BLENDING);
+                        desc
+                    });
+                }
+                let renderer = WgpuTestRenderer::from_setup_and_format(
+                    setup,
+                    RendererOptions::PREDICTABLE,
+                    format,
+                );
+                let mut harness = Harness::builder()
+                    .with_size(Vec2::new(220.0, 60.0))
+                    .with_pixels_per_point(1.0)
+                    .renderer(renderer)
+                    .build_ui(|ui| {
+                        ui.ctx().all_styles_mut(|style| {
+                            style.visuals.text_options.subpixel = SubpixelMode::Rgb;
+                        });
+                        let full = ui.ctx().content_rect();
+                        ui.painter().rect_filled(full, 0.0, Color32::BLACK);
+                        let right = egui::Rect::from_min_max(Pos2::new(100.0, 0.0), full.max);
+                        ui.painter().add(egui::Shape::Clear(right));
+                        ui.painter().text(
+                            Pos2::new(10.0, 10.0),
+                            egui::Align2::LEFT_TOP,
+                            "Hamburgefonstiv Hamburgefonstiv",
+                            FontId::proportional(17.0),
+                            Color32::from_white_alpha(175),
+                        );
+                    });
+                harness.run();
+                let image = harness.render().expect("offscreen transparent frame");
+                let (mut lcd, mut gray) = (0, 0);
+                for (x, _, pixel) in image.enumerate_pixels() {
+                    let [r, g, b, a] = pixel.0;
+                    if x < 100 && a == 255 && r != b {
+                        lcd += 1;
+                    }
+                    if x >= 100 && a > 0 && a < 255 {
+                        assert!(
+                            r == g
+                                && g == b
+                                && r.abs_diff(a) <= u8::from(format.remove_srgb_suffix() != format),
+                            "{backend:?} {format:?}: expected premultiplied neutral white, got {pixel:?}"
+                        );
+                        gray += 1;
+                    }
+                }
+                assert!(
+                    lcd > 20 && gray > 20,
+                    "{backend:?}: {lcd} LCD and {gray} transparent glyph pixels"
+                );
+                if let Some(first) = reference.replace(image) {
+                    assert_eq!(
+                        Some(&first),
+                        reference.as_ref(),
+                        "{backend:?} {format:?} channel replay"
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn chromatic_pixels(image: &image::RgbaImage) -> usize {
     image
         .pixels()

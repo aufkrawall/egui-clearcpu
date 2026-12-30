@@ -1,6 +1,6 @@
 // CLEARCPU: sub-pixel (LCD) glyph coverage for the managed font atlas only.
 //
-// This source is appended to `egui.wgsl` after `enable dual_source_blending;`. A
+// Both blend implementations append this source to `egui.wgsl`. A
 // sub-pixel atlas texel stores one coverage per color channel and alpha zero as an
 // explicit tag. Neutral, tinted and full LCD coverage all carry that tag. Zero coverage
 // is (0,0,0,0), while premultiplied color/emoji glyphs retain non-zero alpha.
@@ -19,6 +19,9 @@
 //   cannot read, so it assumes a typical dark page behind light text and a typical light page
 //   behind dark text.
 // * LCD text is not dithered. Noise on its edges would show as sparkle.
+
+// Zero means the destination is proven opaque. An opaque pass binds one zero texel.
+@group(2) @binding(0) var transmission: texture_2d<f32>;
 
 fn is_lcd_texel(tex: vec4<f32>) -> bool {
     return tex.a <= 0.5 / 255.0
@@ -56,8 +59,8 @@ fn lcd_texels_on_pixels(in: VertexOutput) -> bool {
 }
 
 struct LcdOutput {
-    @location(0) @blend_src(0) color: vec4<f32>,
-    @location(0) @blend_src(1) coverage: vec4<f32>,
+    color: vec4<f32>,
+    coverage: vec4<f32>,
 };
 
 fn lcd_output(in: VertexOutput, linear_framebuffer: bool) -> LcdOutput {
@@ -90,8 +93,26 @@ fn lcd_output(in: VertexOutput, linear_framebuffer: bool) -> LcdOutput {
             alpha = alpha_for_linear_blending(alpha, text);
             framebuffer_text = linear_from_gamma_rgb(text);
         }
+        let pixel = min(vec2<u32>(in.position.xy), textureDimensions(transmission) - vec2<u32>(1u));
+        let translucent = textureLoad(transmission, pixel, 0).r > 0.0;
+        if translucent {
+            let contrast = r_locals.text_grayscale_contrast;
+            let k_gray = text_contrast_for(select(-1.0 - contrast, contrast, contrast >= 0.0), text);
+            let f = dot(text, vec3<f32>(0.25, 0.5, 0.25));
+            let c = dot(sampled.rgb, vec3<f32>(1.0 / 3.0));
+            alpha = vec3<f32>(corrected_text_alpha(vec3<f32>(c), k_gray, vec3<f32>(f)).x * in.color.a);
+            if linear_framebuffer {
+                // Use the same byte for linearization and the compositor's alpha.
+                alpha = round(alpha * 255.0) / 255.0;
+            }
+        }
         let mean_alpha = (alpha.r + alpha.g + alpha.b) / 3.0;
         color = vec4<f32>(framebuffer_text * alpha, mean_alpha);
+        if translucent && linear_framebuffer {
+            // Match gray_text_texel: the compositor expects premultiplied gamma bytes
+            // after the target's sRGB conversion, including on a transparent clear.
+            color = vec4<f32>(linear_from_gamma_rgb(text * alpha), mean_alpha);
+        }
         coverage = vec4<f32>(alpha, mean_alpha);
     } else {
         // Color glyphs, grayscale glyphs, and WHITE_UV untextured geometry merged into
@@ -113,14 +134,4 @@ fn lcd_output(in: VertexOutput, linear_framebuffer: bool) -> LcdOutput {
     out.color = color;
     out.coverage = coverage;
     return out;
-}
-
-@fragment
-fn fs_lcd_linear_framebuffer(in: VertexOutput) -> LcdOutput {
-    return lcd_output(in, true);
-}
-
-@fragment
-fn fs_lcd_gamma_framebuffer(in: VertexOutput) -> LcdOutput {
-    return lcd_output(in, false);
 }

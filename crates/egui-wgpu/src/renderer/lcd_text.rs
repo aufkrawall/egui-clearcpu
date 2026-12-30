@@ -12,7 +12,7 @@ fn supports_subpixel_features(features: wgpu::Features) -> bool {
     features.contains(wgpu::Features::DUAL_SOURCE_BLENDING)
 }
 
-/// Whether the LCD pipeline can be built, from both halves of the question.
+/// Whether the dual-source LCD pipeline can be built.
 ///
 /// The device has to advertise dual-source blending, and the dual-source shader has to pass
 /// the deterministic validation that the renderer runs before it asks the backend to
@@ -25,10 +25,24 @@ pub(super) fn subpixel_text_supported(features: wgpu::Features, shader_valid: bo
 
 pub(super) fn lcd_shader_source() -> String {
     format!(
-        "enable dual_source_blending;\n{}{}",
+        "enable dual_source_blending;\n{}{}{}",
         include_str!("../egui.wgsl"),
-        include_str!("../egui_lcd.wgsl")
+        include_str!("../egui_lcd.wgsl"),
+        include_str!("../egui_lcd_dual.wgsl")
     )
+}
+
+pub(super) fn channel_shader() -> &'static str {
+    concat!(
+        include_str!("../egui.wgsl"),
+        include_str!("../egui_lcd.wgsl"),
+        include_str!("../egui_lcd_channels.wgsl")
+    )
+}
+
+pub(super) fn channel_shader_validation() -> &'static Result<(), String> {
+    static VALIDATION: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    VALIDATION.get_or_init(|| validate_lcd_shader_source(channel_shader()))
 }
 
 /// Parse and validate the complete LCD WGSL before asking a backend to compile it.
@@ -490,6 +504,15 @@ mod tests {
             !subpixel_branch.contains("dither_interleaved"),
             "LCD coverage path must stay deterministic without spatial dithering noise"
         );
+    }
+
+    #[test]
+    fn channel_shader_needs_no_dual_source_features() {
+        let source = super::channel_shader();
+        assert!(!source.contains("@blend_src"));
+        super::channel_shader_validation()
+            .as_ref()
+            .expect("valid channel WGSL");
     }
 
     #[test]
