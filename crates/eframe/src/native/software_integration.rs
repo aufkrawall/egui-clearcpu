@@ -534,6 +534,7 @@ mod platform_surface {
         hwnd: HWND,
         buffer: &'a mut Win32Buffer,
         output: &'a mut Output,
+        transparent: bool,
     }
 
     impl FrameBuffer<'_> {
@@ -544,6 +545,14 @@ mod platform_surface {
         /// The distance between two rows, in pixels.
         pub(super) fn stride(&self) -> u32 {
             self.buffer.allocated.0
+        }
+
+        pub(super) fn format(&self) -> egui_software::PixelFormat {
+            if self.transparent {
+                egui_software::PixelFormat::Argb
+            } else {
+                egui_software::PixelFormat::Xrgb
+            }
         }
 
         pub(super) fn pixels_mut(&mut self) -> &mut [u32] {
@@ -602,7 +611,7 @@ mod platform_surface {
             let size = (self.buffer.width, self.buffer.height);
             let lost = matches!(self.output, Output::LostSwapChain);
             if lost || matches!(self.output, Output::New) {
-                match SwapChain::new(self.hwnd, size) {
+                match SwapChain::new(self.hwnd, size, self.transparent) {
                     Ok(chain) => *self.output = Output::SwapChain(chain),
                     Err(err) if lost => log::warn!("software renderer: no new swap chain: {err}"),
                     Err(err) => {
@@ -662,13 +671,14 @@ mod platform_surface {
         hwnd: HWND,
         /// Dropped before the window that it belongs to.
         output: Output,
+        transparent: bool,
         _window: Arc<Window>,
         buffer: Option<Win32Buffer>,
         pub(super) size: (u32, u32),
     }
 
     impl SurfaceState {
-        pub(super) fn new(window: &Arc<Window>) -> crate::Result<Self> {
+        pub(super) fn new(window: &Arc<Window>, transparent: bool) -> crate::Result<Self> {
             let raw = window
                 .window_handle()
                 .map_err(|err| crate::Error::AppCreation(format!("window_handle: {err}").into()))?
@@ -696,7 +706,16 @@ mod platform_surface {
             }
             Ok(Self {
                 hwnd,
-                output: Output::New,
+                output: if transparent {
+                    let size = window.inner_size();
+                    Output::SwapChain(
+                        SwapChain::new(hwnd, (size.width.max(1), size.height.max(1)), true)
+                            .map_err(|err| crate::Error::AppCreation(err.into()))?,
+                    )
+                } else {
+                    Output::New
+                },
+                transparent,
                 _window: Arc::clone(window),
                 buffer: None,
                 size: (0, 0),
@@ -722,6 +741,7 @@ mod platform_surface {
                 hwnd: self.hwnd,
                 buffer,
                 output: &mut self.output,
+                transparent: self.transparent,
             })
         }
 
@@ -799,6 +819,7 @@ mod platform_surface {
                     hwnd: ptr::null_mut(),
                     buffer,
                     output: &mut Output::Copy,
+                    transparent: false,
                 };
                 let stride = frame.stride();
                 let mut target =
@@ -865,6 +886,7 @@ mod platform_surface {
                 hwnd: window,
                 buffer: slot.as_mut().expect("just made"),
                 output: &mut output,
+                transparent: false,
             };
             let everything = egui_software::PixelRect {
                 min_x: 0,
@@ -880,6 +902,9 @@ mod platform_surface {
         }
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+mod wayland_argb;
 
 #[cfg(not(target_os = "windows"))]
 mod platform_surface {
@@ -899,24 +924,45 @@ mod platform_surface {
     /// Painting incrementally into either one leaves every undamaged pixel as
     /// whatever that buffer happened to contain -- stale or uninitialised
     /// regions, which is exactly how the Linux window ends up with black boxes.
-    pub(super) struct FrameBuffer<'a> {
-        buffer: softbuffer::Buffer<'a, Arc<Window>, Arc<Window>>,
+    pub(super) enum FrameBuffer<'a> {
+        Soft(softbuffer::Buffer<'a, Arc<Window>, Arc<Window>>),
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        Argb(&'a mut super::wayland_argb::Surface),
     }
 
     impl FrameBuffer<'_> {
         /// `softbuffer`'s own age: `1` only for the buffer that was presented on
         /// the previous frame, at the size the pixels were painted at.
         pub(super) fn age(&self) -> u8 {
-            self.buffer.age()
+            match self {
+                Self::Soft(buffer) => buffer.age(),
+                #[cfg(all(target_os = "linux", feature = "wayland"))]
+                Self::Argb(surface) => surface.age(),
+            }
         }
 
-        /// The distance between two rows, in pixels.
+        pub(super) fn format(&self) -> egui_software::PixelFormat {
+            match self {
+                Self::Soft(_) => egui_software::PixelFormat::Xrgb,
+                #[cfg(all(target_os = "linux", feature = "wayland"))]
+                Self::Argb(_) => egui_software::PixelFormat::Argb,
+            }
+        }
+
         pub(super) fn stride(&self) -> u32 {
-            self.buffer.width().get()
+            match self {
+                Self::Soft(buffer) => buffer.width().get(),
+                #[cfg(all(target_os = "linux", feature = "wayland"))]
+                Self::Argb(surface) => surface.stride(),
+            }
         }
 
         pub(super) fn pixels_mut(&mut self) -> &mut [u32] {
-            &mut self.buffer
+            match self {
+                Self::Soft(buffer) => buffer,
+                #[cfg(all(target_os = "linux", feature = "wayland"))]
+                Self::Argb(surface) => surface.pixels(),
+            }
         }
 
         /// Present this exact painted buffer so backends like macOS CoreGraphics (whose
@@ -927,8 +973,13 @@ mod platform_surface {
             rects: &[egui_software::PixelRect],
             validate_full: bool,
         ) -> Result<(), String> {
+            let buffer = match self {
+                Self::Soft(buffer) => buffer,
+                #[cfg(all(target_os = "linux", feature = "wayland"))]
+                Self::Argb(surface) => return surface.present(rects, validate_full),
+            };
             let presented = if validate_full {
-                self.buffer.present()
+                buffer.present()
             } else {
                 let sb_rects: Vec<softbuffer::Rect> = rects
                     .iter()
@@ -944,9 +995,9 @@ mod platform_surface {
                     })
                     .collect();
                 if sb_rects.is_empty() {
-                    self.buffer.present()
+                    buffer.present()
                 } else {
-                    self.buffer.present_with_damage(&sb_rects)
+                    buffer.present_with_damage(&sb_rects)
                 }
             };
             presented.map_err(|err| format!("softbuffer present: {err}"))?;
@@ -955,15 +1006,33 @@ mod platform_surface {
     }
 
     pub(super) struct SurfaceState {
-        /// Field order is load-bearing: `surface` borrows from `_context`, and Rust drops
-        /// fields in declaration order.
-        surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
-        _context: softbuffer::Context<Arc<Window>>,
+        output: Output,
         pub(super) size: (u32, u32),
     }
 
+    enum Output {
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        Argb(Box<super::wayland_argb::Surface>),
+        /// Field order is load-bearing: `surface` borrows from `_context`, and Rust drops
+        /// fields in declaration order.
+        Soft {
+            surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+            _context: softbuffer::Context<Arc<Window>>,
+        },
+    }
+
     impl SurfaceState {
-        pub(super) fn new(window: &Arc<Window>) -> crate::Result<Self> {
+        pub(super) fn new(window: &Arc<Window>, transparent: bool) -> crate::Result<Self> {
+            #[cfg(all(target_os = "linux", feature = "wayland"))]
+            if transparent && super::is_wayland(window) {
+                let surface =
+                    super::wayland_argb::Surface::new(window).map_err(crate::Error::AppCreation)?;
+                return Ok(Self {
+                    output: Output::Argb(Box::new(surface)),
+                    size: (0, 0),
+                });
+            }
+            let _ = transparent;
             let context = softbuffer::Context::new(Arc::clone(window)).map_err(|err| {
                 crate::Error::AppCreation(format!("softbuffer context: {err}").into())
             })?;
@@ -972,8 +1041,10 @@ mod platform_surface {
                     crate::Error::AppCreation(format!("softbuffer surface: {err}").into())
                 })?;
             Ok(Self {
-                surface,
-                _context: context,
+                output: Output::Soft {
+                    surface,
+                    _context: context,
+                },
                 size: (0, 0),
             })
         }
@@ -986,19 +1057,26 @@ mod platform_surface {
             if self.size == (width.get(), height.get()) {
                 return Ok(());
             }
-            self.surface
-                .resize(width, height)
-                .map_err(|err| format!("resize: {err}"))?;
+            match &mut self.output {
+                Output::Soft { surface, .. } => surface
+                    .resize(width, height)
+                    .map_err(|err| format!("resize: {err}"))?,
+                #[cfg(all(target_os = "linux", feature = "wayland"))]
+                Output::Argb(_) => {}
+            }
             self.size = (width.get(), height.get());
             Ok(())
         }
 
         pub(super) fn buffer_mut(&mut self) -> Result<FrameBuffer<'_>, String> {
-            let buffer = self
-                .surface
-                .buffer_mut()
-                .map_err(|err| format!("softbuffer buffer: {err}"))?;
-            Ok(FrameBuffer { buffer })
+            match &mut self.output {
+                Output::Soft { surface, .. } => surface
+                    .buffer_mut()
+                    .map(FrameBuffer::Soft)
+                    .map_err(|err| format!("softbuffer buffer: {err}")),
+                #[cfg(all(target_os = "linux", feature = "wayland"))]
+                Output::Argb(surface) => surface.acquire(self.size).map(FrameBuffer::Argb),
+            }
         }
 
         /// Free the surface of a window that stays hidden. Returns whether there was one.
@@ -1040,6 +1118,7 @@ struct SoftwareWinitRunning<'app> {
     info: ViewportInfo,
 
     painter: egui_software::Painter,
+    transparent: bool,
     /// `Context` must outlive `Surface`, and both borrow the window, so they are kept
     /// together and behind an `Rc<RefCell<..>>` for the same reason glow keeps its
     /// painter that way: the repaint callback needs a weak handle.
@@ -1141,7 +1220,7 @@ impl<'app> SoftwareWinitApp<'app> {
             .take()
             .unwrap_or_else(|| create_egui_context(storage.as_deref()));
 
-        let window = {
+        let (window, surface_state, transparent) = {
             let mut window_settings = epi_integration::load_window_settings(storage.as_deref());
             let mut builder = epi_integration::viewport_builder(
                 egui_ctx.zoom_factor(),
@@ -1151,13 +1230,38 @@ impl<'app> SoftwareWinitApp<'app> {
             )
             .with_visible(false); // shown after the first frame, to avoid a flash of empty window
             builder.title.get_or_insert_with(|| self.app_name.clone());
-            let window = egui_winit::create_window(&egui_ctx, event_loop, &builder)
-                .map_err(crate::Error::Winit)?;
+            let create = |builder: &egui::ViewportBuilder| -> crate::Result<_> {
+                let transparent = builder.transparent.unwrap_or(false)
+                    && (cfg!(target_os = "windows")
+                        || cfg!(all(target_os = "linux", feature = "wayland")));
+                #[cfg(target_os = "windows")]
+                let window = if transparent {
+                    epi_integration::composition_window(&egui_ctx, event_loop, builder)
+                } else {
+                    egui_winit::create_window(&egui_ctx, event_loop, builder)
+                };
+                #[cfg(not(target_os = "windows"))]
+                let window = egui_winit::create_window(&egui_ctx, event_loop, builder);
+                let window = window.map_err(crate::Error::Winit)?;
+                let window = Arc::new(window);
+                let transparent =
+                    transparent && (cfg!(target_os = "windows") || is_wayland(&window));
+                let surface = SurfaceState::new(&window, transparent)?;
+                Ok((window, surface, transparent))
+            };
+            let (window, surface, transparent) = match create(&builder) {
+                Err(err) if builder.transparent == Some(true) => {
+                    log::warn!(
+                        "Transparent software surface unavailable: {err}; opening an opaque window"
+                    );
+                    builder.transparent = Some(false);
+                    create(&builder)?
+                }
+                result => result?,
+            };
             epi_integration::apply_window_settings(&window, window_settings);
-            Arc::new(window)
+            (window, surface, transparent)
         };
-
-        let surface_state = SurfaceState::new(&window)?;
 
         let mut egui_winit = egui_winit::State::new(
             egui_ctx.clone(),
@@ -1171,7 +1275,7 @@ impl<'app> SoftwareWinitApp<'app> {
         );
         egui_winit.set_clipboard_shortcuts(self.native_options.clipboard_shortcuts);
 
-        let integration = EpiIntegration::new(
+        let mut integration = EpiIntegration::new(
             egui_ctx.clone(),
             &window,
             &self.app_name,
@@ -1185,6 +1289,7 @@ impl<'app> SoftwareWinitApp<'app> {
             None,
         );
 
+        integration.frame.info.transparent_surface = transparent;
         {
             let event_loop_proxy = Arc::clone(&self.repaint_proxy);
             integration
@@ -1266,6 +1371,7 @@ impl<'app> SoftwareWinitApp<'app> {
             egui_winit,
             info,
             painter: egui_software::Painter::new(),
+            transparent,
             surface: Rc::new(RefCell::new(Some(surface_state))),
             residency: ResidencyTimer::default(),
             has_presented_once: false,
@@ -1463,11 +1569,14 @@ impl SoftwareWinitRunning<'_> {
 
         self.pending_deltas.append(textures_delta);
 
-        if !self.warned_about_opaque_surface && shows_views_below(&platform_output) {
+        if !self.transparent
+            && !self.warned_about_opaque_surface
+            && shows_views_below(&platform_output)
+        {
             self.warned_about_opaque_surface = true;
             log::warn!(
-                "An embedded view below egui's surface is shown, but the software renderer \
-                 always paints an opaque surface. Use the wgpu renderer."
+                "An embedded view below egui's surface requires a transparent window. \
+                 Set ViewportBuilder::with_transparent(true) on Windows or Wayland."
             );
         }
 
@@ -1546,7 +1655,7 @@ impl SoftwareWinitRunning<'_> {
             {
                 let mut surface_slot = self.surface.borrow_mut();
                 if surface_slot.is_none() {
-                    match SurfaceState::new(&self.window) {
+                    match SurfaceState::new(&self.window, self.transparent) {
                         Ok(fresh) => *surface_slot = Some(fresh),
                         Err(err) => {
                             log::warn!("software renderer surface recreate failed: {err}");
@@ -1578,18 +1687,22 @@ impl SoftwareWinitRunning<'_> {
                                 );
                                 let paint_start = Instant::now();
                                 let stride = buffer.stride();
+                                let format = buffer.format();
                                 let damage = if let Some(mut target) =
                                     egui_software::Target::with_stride(
                                         buffer.pixels_mut(),
                                         size.width,
                                         size.height,
                                         stride,
-                                    ) {
+                                    )
+                                    .map(|t| t.with_format(format))
+                                {
                                     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-                                    let clear_color = egui::Color32::from_rgb(
+                                    let clear_color = egui::Color32::from_rgba_premultiplied(
                                         byte(clear[0]),
                                         byte(clear[1]),
                                         byte(clear[2]),
+                                        byte(clear[3]),
                                     );
                                     Some(self.painter.paint_shapes_damaged_aged(
                                         &mut target,

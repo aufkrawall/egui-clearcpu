@@ -283,7 +283,7 @@ impl<'app> WgpuWinitApp<'app> {
 
         let wgpu_render_state = painter.render_state();
 
-        let integration = EpiIntegration::new(
+        let mut integration = EpiIntegration::new(
             egui_ctx.clone(),
             &window,
             &self.app_name,
@@ -295,6 +295,9 @@ impl<'app> WgpuWinitApp<'app> {
             None,
             wgpu_render_state.clone(),
         );
+        // CLEARCPU: use the negotiated compositor mode for the app's backdrop.
+        integration.frame.info.transparent_surface =
+            painter.has_premultiplied_surface(ViewportId::ROOT);
 
         {
             let event_loop_proxy = Arc::clone(&self.repaint_proxy);
@@ -1338,7 +1341,24 @@ fn create_window(
     )
     .with_visible(false); // Start hidden until we render the first frame to fix white flash on startup (https://github.com/emilk/egui/pull/3631)
 
-    let window = egui_winit::create_window(egui_ctx, event_loop, &viewport_builder)?;
+    // CLEARCPU: only a DX12-only visual configuration guarantees DirectComposition.
+    let create = egui_winit::create_window;
+    #[cfg(windows)]
+    let create = if viewport_builder.transparent == Some(true)
+        && let egui_wgpu::WgpuSetup::CreateNew(setup) = &native_options.wgpu_options.wgpu_setup
+        && setup.instance_descriptor.backends == crate::wgpu::Backends::DX12
+        && setup
+            .instance_descriptor
+            .backend_options
+            .dx12
+            .presentation_system
+            == crate::wgpu::Dx12SwapchainKind::DxgiFromVisual
+    {
+        epi_integration::composition_window
+    } else {
+        create
+    };
+    let window = create(egui_ctx, event_loop, &viewport_builder)?;
     epi_integration::apply_window_settings(&window, window_settings);
     Ok((window, viewport_builder))
 }

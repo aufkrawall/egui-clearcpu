@@ -1199,6 +1199,9 @@ pub struct Location {
 /// Information about the integration passed to the use app each frame.
 #[derive(Clone, Debug)]
 pub struct IntegrationInfo {
+    /// CLEARCPU: the compositor accepts premultiplied pixels from this native window.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub transparent_surface: bool,
     /// Information about the surrounding web environment.
     #[cfg(target_arch = "wasm32")]
     pub web_info: WebInfo,
@@ -1231,6 +1234,8 @@ impl IntegrationInfo {
                     origin: "http://localhost".to_owned(),
                 },
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            transparent_surface: false,
             cpu_usage: None,
         }
     }

@@ -658,6 +658,10 @@ several monitors, remote sessions, a display that is asleep, and other versions 
   `egui_kittest` exercises both sides of the boundary on UNORM and sRGB targets.
   The dual-source and three-channel pipelines share `egui_lcd.wgsl`. The latter
   replays atlas meshes with one write mask per color and writes alpha once.
+- `eframe` reports the negotiated root surface via `IntegrationInfo::transparent_surface`.
+  The software path uses WARP and DirectComposition on Windows and two ARGB8888
+  shared-memory buffers on Wayland. A DX12-only wgpu setup using `DxgiFromVisual`
+  shares the Windows creation path. Native materials and text preferences belong to the app.
 
 ## Rebase runbook
 

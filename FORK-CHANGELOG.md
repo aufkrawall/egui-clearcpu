@@ -5,6 +5,14 @@ Changes of this fork relative to upstream egui. Upstream's own changes are in
 
 ## Unreleased
 
+### Added
+
+- **Transparent windows** can show a system backdrop through the CPU renderer on Windows
+  and Wayland. With subpixel text enabled, CPU and wgpu keep LCD edges on opaque panels
+  and use grayscale wherever the compositor contributes to a glyph's background.
+- **Subpixel text without dual-source blending** works on Windows and Linux wgpu
+  devices by drawing the font atlas once per color channel.
+
 ## 0.38.1-clearcpu.14 - 2026-12-29
 
 ### Added

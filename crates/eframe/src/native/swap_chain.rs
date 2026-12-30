@@ -17,6 +17,8 @@
 
 #![expect(unsafe_code)]
 
+mod composition;
+
 use core::{
     ffi::c_void,
     mem,
@@ -51,6 +53,7 @@ pub(super) struct SwapChain {
     pending: Pending,
     chain: Com,
     context: Context,
+    _composition: Option<composition::Visual>,
 
     size: (u32, u32),
 
@@ -68,7 +71,7 @@ const FLAGS: u32 = 0x40;
 const MAX_WAIT_MS: u32 = 100;
 
 impl SwapChain {
-    pub fn new(window: HWND, size: (u32, u32)) -> Result<Self, String> {
+    pub fn new(window: HWND, size: (u32, u32), transparent: bool) -> Result<Self, String> {
         let (device, context) = warp_device()?;
         let dxgi_device = device.cast(&IDXGI_DEVICE)?;
         let adapter = dxgi_device.get("GetAdapter", |this, out| {
@@ -91,7 +94,7 @@ impl SwapChain {
             }
         })?;
 
-        let description = SwapChainDescription {
+        let mut description = SwapChainDescription {
             width: size.0,
             height: size.1,
             format: FORMAT_B8G8R8A8,
@@ -105,30 +108,39 @@ impl SwapChain {
             alpha_mode: 3, // DXGI_ALPHA_MODE_IGNORE
             flags: FLAGS,
         };
-        let chain = factory.get("CreateSwapChainForHwnd", |this, out| {
-            // SAFETY: the signature of `IDXGIFactory2::CreateSwapChainForHwnd`. The caller's
-            // thread owns `window`.
-            unsafe {
-                let f: unsafe extern "system" fn(
-                    *mut c_void,
-                    *mut c_void,
-                    HWND,
-                    *const SwapChainDescription,
-                    *const c_void,
-                    *mut c_void,
-                    *mut *mut c_void,
-                ) -> HRESULT = mem::transmute(factory.function(15));
-                f(
-                    this,
-                    device.0.as_ptr(),
-                    window,
-                    &raw const description,
-                    ptr::null(),
-                    ptr::null_mut(),
-                    out,
-                )
-            }
-        })?;
+        let (chain, composition) = if transparent {
+            description.scaling = 0; // DXGI_SCALING_STRETCH
+            description.alpha_mode = 1; // DXGI_ALPHA_MODE_PREMULTIPLIED
+            let (chain, visual) =
+                composition::attach(window, &factory, &device, &dxgi_device, &description)?;
+            (chain, Some(visual))
+        } else {
+            let chain = factory.get("CreateSwapChainForHwnd", |this, out| {
+                // SAFETY: the signature of `IDXGIFactory2::CreateSwapChainForHwnd`. The caller's
+                // thread owns `window`.
+                unsafe {
+                    let f: unsafe extern "system" fn(
+                        *mut c_void,
+                        *mut c_void,
+                        HWND,
+                        *const SwapChainDescription,
+                        *const c_void,
+                        *mut c_void,
+                        *mut *mut c_void,
+                    ) -> HRESULT = mem::transmute(factory.function(15));
+                    f(
+                        this,
+                        device.0.as_ptr(),
+                        window,
+                        &raw const description,
+                        ptr::null(),
+                        ptr::null_mut(),
+                        out,
+                    )
+                }
+            })?;
+            (chain, None)
+        };
         // Keep DXGI from handling Alt+Enter and from watching the messages of the window.
         // SAFETY: the signature of `IDXGIFactory::MakeWindowAssociation`.
         let result = unsafe {
@@ -143,6 +155,7 @@ impl SwapChain {
             pending: Pending::new(),
             chain,
             context: Context(context),
+            _composition: composition,
             size,
             missing: None,
         })
@@ -571,6 +584,15 @@ mod tests {
     /// in there would crash or fail.
     #[test]
     fn pictures_of_changing_size_reach_a_hidden_window() {
+        present_and_resize(false);
+    }
+
+    #[test]
+    fn premultiplied_pictures_reach_a_composition_visual_after_resize() {
+        present_and_resize(true);
+    }
+
+    fn present_and_resize(transparent: bool) {
         // SAFETY: the class belongs to Windows and the strings end with a zero.
         let window = unsafe {
             CreateWindowExW(
@@ -589,8 +611,9 @@ mod tests {
             )
         };
         assert!(!window.is_null(), "no window");
-        let pixels = vec![0x0011_2233; 320 * 200];
-        let mut chain = SwapChain::new(window, (300, 200)).expect("Windows 10 has WARP");
+        let pixels = vec![0x8011_2233; 320 * 200];
+        let mut chain =
+            SwapChain::new(window, (300, 200), transparent).expect("Windows 10 has WARP");
         for (size, changed) in [
             ((300, 200), everything((300, 200))),
             ((300, 200), rect(10, 20, 30, 40)),
@@ -618,7 +641,7 @@ mod tests {
         );
         // A window that was hidden for a while gets a new one.
         drop(chain);
-        drop(SwapChain::new(window, (300, 200)).expect("the old one is gone"));
+        drop(SwapChain::new(window, (300, 200), transparent).expect("the old one is gone"));
         // SAFETY: created above, on this thread.
         unsafe { DestroyWindow(window) };
     }

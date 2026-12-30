@@ -12,6 +12,27 @@ use egui_winit::{EventResponse, WindowSettings};
 
 use crate::epi;
 
+/// CLEARCPU: `DirectComposition` supplies the entire client area. A GDI redirection
+/// bitmap behind the visual would hide the system backdrop.
+#[cfg(all(
+    windows,
+    any(feature = "software", feature = "wgpu_no_default_features")
+))]
+pub(super) fn composition_window(
+    ctx: &egui::Context,
+    event_loop: &ActiveEventLoop,
+    builder: &ViewportBuilder,
+) -> Result<winit::window::Window, winit::error::OsError> {
+    use winit::platform::windows::WindowAttributesExtWindows as _;
+    let attributes = egui_winit::create_winit_window_attributes(ctx, builder.clone())
+        .with_no_redirection_bitmap(true);
+    let attributes =
+        egui_winit::apply_monitor_to_window_attributes(attributes, builder, event_loop);
+    let window = event_loop.create_window(attributes)?;
+    egui_winit::apply_viewport_builder_to_window(ctx, &window, builder);
+    Ok(window)
+}
+
 #[cfg_attr(target_os = "ios", allow(dead_code, unused_variables, unused_mut))]
 pub fn viewport_builder(
     egui_zoom_factor: f32,
@@ -226,7 +247,7 @@ impl EpiIntegration {
         >,
     ) -> Self {
         let frame = epi::Frame {
-            info: epi::IntegrationInfo { cpu_usage: None },
+            info: epi::IntegrationInfo { cpu_usage: None, transparent_surface: false },
             storage,
             #[cfg(feature = "glow")]
             gl,

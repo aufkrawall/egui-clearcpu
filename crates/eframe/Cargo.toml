@@ -82,6 +82,7 @@ persistence = ["egui-winit/serde", "egui/persistence", "ron", "serde"]
 ##
 ## If you are compiling for Linux (or want to test on a CI system using Linux), you should enable this feature.
 wayland = [
+  "dep:sctk", "dep:wayland-client", "dep:bytemuck",
   "egui-winit/wayland",
   "egui-wgpu?/wayland",
   "egui_glow?/wayland",
@@ -193,6 +194,12 @@ glutin-winit = { workspace = true, optional = true, default-features = false, fe
   "egl",
   "wgl",
 ] }
+
+# CLEARCPU: Wayland's alpha-bearing wl_shm surfaces.
+[target.'cfg(target_os = "linux")'.dependencies]
+sctk = { package = "smithay-client-toolkit", version = "0.19.2", default-features = false, optional = true }
+wayland-client = { version = "0.31.15", features = ["system", "dlopen"], optional = true }
+bytemuck = { workspace = true, optional = true }
 
 # mac:
 [target.'cfg(any(target_os = "macos"))'.dependencies]

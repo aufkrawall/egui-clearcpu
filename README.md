@@ -3,8 +3,8 @@
 > **Fork notice.** This is [aufkrawall/egui-clearcpu](https://github.com/aufkrawall/egui-clearcpu),
 > an unofficial fork of [emilk/egui](https://github.com/emilk/egui). It adds:
 >
-> - **ClearType-style sub-pixel text** for the CPU renderer and for `egui-wgpu` on devices with
->   dual-source blending
+> - **ClearType-style sub-pixel text** on the CPU and in `egui-wgpu`, including opaque
+>   panels inside transparent windows on Windows and Wayland
 > - **A native CPU renderer** (`eframe::Renderer::Software`) that needs no GPU, driver or shader
 >   compiler and repaints only what changed
 > - **Lower idle and input load:** pointer and wheel repaints follow the display refresh rate, and

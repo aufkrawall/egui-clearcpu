@@ -98,13 +98,20 @@ on a Ryzen 7 5700X, so little is left for the UI code.
 - **Work for a hidden window belongs in `App::logic`.** `App::ui` does not run while the window is
   hidden or minimized.
 
+## Transparent windows
+
+Set `ViewportBuilder::with_transparent(true)` before opening the window. Check
+`CreationContext::integration_info.transparent_surface` before applying a backdrop.
+On success the CPU renderer sends premultiplied pixels to a DirectComposition visual.
+Use a transparent clear color and paint opaque panels behind dense text. A
+`Shape::Clear` can also expose a region inside a painted panel. LCD text works even
+on translucent controls over opaque pixels. Edges over the backdrop use grayscale.
+
 ## What does not work
 
 - **GDI in egui's window:** `BitBlt` and other GDI functions have no effect on it, because it has a swap
   chain. Show a picture as an egui texture instead, or in a window of its own.
 - **`egui::PaintCallback`:** It needs a GPU renderer and is skipped.
-- **Transparent windows, and views below egui's surface:** The renderer always paints an opaque
-  surface.
 
 ## Find out why it is slow
 
